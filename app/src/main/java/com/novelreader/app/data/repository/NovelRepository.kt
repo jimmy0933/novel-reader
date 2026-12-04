@@ -343,14 +343,44 @@ class NovelRepository(private val context: Context) {
         totalNew
     }
 
+    private val browserUserAgent =
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+    /** 取出內建瀏覽器已有的 Cookie（含已通過驗證的 Cookie），讓直接連線與瀏覽器看到同樣內容 */
+    private fun browserCookies(url: String): String? {
+        return try {
+            val cm = android.webkit.CookieManager.getInstance()
+            val host = try { java.net.URI(url).host.orEmpty() } catch (e: Exception) { "" }
+            val urls = mutableListOf(url)
+            if (host == "xszj.org" || host.endsWith(".xszj.org")) {
+                urls.add("https://xszj.org/")
+                urls.add("https://m.xszj.org/")
+            }
+            urls.mapNotNull { cm.getCookie(it) }.filter { it.isNotBlank() }
+                .flatMap { it.split(";") }.map { it.trim() }.filter { it.isNotEmpty() }
+                .distinctBy { it.substringBefore('=') }
+                .joinToString("; ").ifBlank { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun isVerificationPage(html: String): Boolean =
+        (html.contains("验证码") || html.contains("驗證碼")) && html.contains("captcha", ignoreCase = true)
+
     private fun fetchHtml(url: String): String {
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
-            .build()
-        httpClient.newCall(request).execute().use { response ->
+            .header("User-Agent", browserUserAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        browserCookies(url)?.let { builder.header("Cookie", it) }
+        httpClient.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $url")
-            return response.body?.string() ?: throw IllegalStateException("無法讀取網頁內容")
+            val body = response.body?.string() ?: throw IllegalStateException("無法讀取網頁內容")
+            if (isVerificationPage(body)) {
+                throw IllegalStateException("網站要求驗證碼，請先在內建瀏覽器完成驗證後再加入書架")
+            }
+            return body
         }
     }
 
@@ -382,20 +412,29 @@ class NovelRepository(private val context: Context) {
     suspend fun importNovelFromUrl(rawUrl: String, htmlContent: String? = null): Result<NovelEntity> = withContext(Dispatchers.IO) {
         try {
             val url = parser.xszjBookUrl(rawUrl) ?: rawUrl
-            val html = if (!htmlContent.isNullOrBlank() && url == rawUrl) {
-                htmlContent
-            } else {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
-                    .build()
-                val response = httpClient.newCall(request).execute()
-                response.body?.string() ?: throw IllegalStateException("無法讀取網頁內容")
-            }
 
-            val detail = loadFullDetail(html, url)
-            if (detail.chapters.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("找不到章節清單，請確認網址或透過內建瀏覽器驗證後匯入"))
+            var detailOrNull: com.novelreader.app.data.parser.ParsedNovelDetail? = null
+            var failure: Throwable? = null
+            try {
+                val html = if (!htmlContent.isNullOrBlank() && url == rawUrl) htmlContent else fetchHtml(url)
+                detailOrNull = loadFullDetail(html, url)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                failure = e
+            }
+            // 直接連線失敗或解析不到章節時，改用內建瀏覽器目前看到的頁面內容（至少匯入頁面上列出的章節）
+            if ((detailOrNull == null || detailOrNull.chapters.isEmpty()) && !htmlContent.isNullOrBlank()) {
+                try {
+                    val fallback = parser.parseNovelDetail(htmlContent, rawUrl)
+                    if (fallback.chapters.isNotEmpty()) detailOrNull = fallback
+                } catch (e: Exception) {
+                    if (failure == null) failure = e
+                }
+            }
+            val detail = detailOrNull
+            if (detail == null || detail.chapters.isEmpty()) {
+                val reason = failure?.message?.let { "（$it）" } ?: ""
+                return@withContext Result.failure(IllegalStateException("找不到章節清單$reason，請確認網址或透過內建瀏覽器驗證後匯入"))
             }
 
             val novelId = hashUrl(url)

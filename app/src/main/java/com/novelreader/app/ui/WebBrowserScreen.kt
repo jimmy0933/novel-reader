@@ -55,7 +55,15 @@ fun WebBrowserScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("瀏覽並匯入小說", style = MaterialTheme.typography.titleMedium) },
+                title = {
+                    Text(
+                        "瀏覽小說",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "返回")
