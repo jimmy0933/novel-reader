@@ -79,4 +79,14 @@ class XszjParserTest {
         // 單頁章節沒有分頁
         assertNull(parser.parseXszjNextPageUrl(sample("xszj_chapter.html"), "https://xszj.org/b/103995/c/1407677"))
     }
+
+    @Test
+    fun emptyTocPointsToSameNameBook() {
+        val html = sample("xszj_toc_empty_alt.html")
+        val tocUrl = "https://xszj.org/b/494094/cs/1"
+        assertTrue(parser.parseXszjTocPage(html, tocUrl).isEmpty())
+        assertEquals("https://xszj.org/b/425982/cs/1", parser.parseXszjAltTocUrl(html, tocUrl))
+        // 正常有章節的目錄頁沒有轉向連結
+        assertNull(parser.parseXszjAltTocUrl(sample("xszj_toc1.html"), "https://xszj.org/b/103995/cs/1"))
+    }
 }

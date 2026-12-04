@@ -210,6 +210,8 @@ class NovelDownloadWorker(
                         }
                         overallFailed++
                         failedChaptersIndices.add(chapter.chapterIndex)
+                        // 失敗多半是網站限流，放慢節奏避免越抓越被擋
+                        delay(4_000L)
                     }
 
                     // 隨機間隔避免被網站判定為機器人而限速或斷線

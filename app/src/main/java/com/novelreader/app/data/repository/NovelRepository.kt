@@ -137,6 +137,10 @@ class NovelRepository(private val context: Context) {
                 call.execute().use { response ->
                     val statusCode = response.code
 
+                    if (statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504) {
+                        // 網站暫時限流 / 忙碌：視為暫時性錯誤，稍後重試
+                        throw IllegalStateException("HTTP $statusCode: 網站暫時限流，稍後重試")
+                    }
                     if (!response.isSuccessful) {
                         val msg = when (statusCode) {
                             403 -> "HTTP 403: 存取被拒絕（可能有機器人防護）"
@@ -174,7 +178,7 @@ class NovelRepository(private val context: Context) {
                             val part = parser.parseChapterContent(pageHtml)
                             if (part.isNotBlank()) parts.add(part)
                             pages++
-                            delay(150)
+                            delay(500)
                         }
                         content = parts.joinToString("\n\n")
                     }
@@ -195,7 +199,8 @@ class NovelRepository(private val context: Context) {
                 // But we don't want to cancel the coroutine for just a network timeout
                 lastException = e
                 if (attempt < maxAttempts) {
-                    delay(500L * attempt)
+                    val limited = e.message?.startsWith("HTTP 429") == true || e.message?.startsWith("HTTP 50") == true
+                    delay(if (limited) 6_000L * attempt else 500L * attempt)
                 }
             }
         }
@@ -208,12 +213,7 @@ class NovelRepository(private val context: Context) {
     suspend fun syncLatestChapters(novelId: String): Result<Int> = withContext(Dispatchers.IO) {
         try {
             val novel = novelDao.getNovelById(novelId) ?: return@withContext Result.failure(IllegalStateException("找不到此作品"))
-            val request = Request.Builder()
-                .url(novel.sourceUrl)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
-                .build()
-            val response = httpClient.newCall(request).execute()
-            val html = response.body?.string() ?: return@withContext Result.failure(IllegalStateException("無法連線讀取最新目錄"))
+            val html = fetchHtml(novel.sourceUrl)
 
             val detail = loadFullDetail(html, novel.sourceUrl)
             if (detail.chapters.isEmpty()) {
@@ -352,7 +352,7 @@ class NovelRepository(private val context: Context) {
                 totalNew += result.getOrNull() ?: 0
                 syncPrefs.edit().putLong("last_sync_${novel.id}", System.currentTimeMillis()).apply()
             }
-            delay(1_000L)
+            delay(3_000L)
         }
         totalNew
     }
@@ -383,19 +383,33 @@ class NovelRepository(private val context: Context) {
         (html.contains("验证码") || html.contains("驗證碼")) && html.contains("captcha", ignoreCase = true)
 
     private fun fetchHtml(url: String): String {
-        val builder = Request.Builder()
-            .url(url)
-            .header("User-Agent", browserUserAgent)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        browserCookies(url)?.let { builder.header("Cookie", it) }
-        httpClient.newCall(builder.build()).execute().use { response ->
-            if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $url")
-            val body = response.body?.string() ?: throw IllegalStateException("無法讀取網頁內容")
-            if (isVerificationPage(body)) {
-                throw IllegalStateException("網站要求驗證碼，請先在內建瀏覽器完成驗證後再加入書架")
+        var lastError: IllegalStateException? = null
+        for (attempt in 1..4) {
+            val builder = Request.Builder()
+                .url(url)
+                .header("User-Agent", browserUserAgent)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            browserCookies(url)?.let { builder.header("Cookie", it) }
+            httpClient.newCall(builder.build()).execute().use { response ->
+                val code = response.code
+                if (code == 429 || code == 502 || code == 503 || code == 504) {
+                    // 限流：依 Retry-After（或遞增等待）後重試
+                    val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                    lastError = IllegalStateException("HTTP $code: $url")
+                    if (attempt < 4) {
+                        Thread.sleep(((retryAfter ?: (4L * attempt)).coerceIn(1L, 30L)) * 1000L)
+                    }
+                    return@use
+                }
+                if (!response.isSuccessful) throw IllegalStateException("HTTP $code: $url")
+                val body = response.body?.string() ?: throw IllegalStateException("無法讀取網頁內容")
+                if (isVerificationPage(body)) {
+                    throw IllegalStateException("網站要求驗證碼，請先在內建瀏覽器完成驗證後再加入書架")
+                }
+                return body
             }
-            return body
         }
+        throw lastError ?: IllegalStateException("無法讀取網頁內容")
     }
 
     /**
@@ -405,19 +419,40 @@ class NovelRepository(private val context: Context) {
         val detail = parser.parseNovelDetail(html, url)
         val bookUrl = parser.xszjBookUrl(url) ?: return detail
 
-        val firstUrl = parser.xszjTocFirstUrl(bookUrl)
-        val firstHtml = fetchHtml(firstUrl)
-        val pageUrls = parser.parseXszjTocPageUrls(firstHtml, firstUrl)
-        val seen = mutableSetOf<String>()
-        val all = mutableListOf<com.novelreader.app.data.parser.ParsedChapterInfo>()
-        for (pageUrl in pageUrls) {
-            val pageHtml = if (pageUrl == firstUrl) firstHtml else fetchHtml(pageUrl)
-            for (c in parser.parseXszjTocPage(pageHtml, pageUrl)) {
-                if (seen.add(c.url)) all.add(c)
+        var firstUrl = parser.xszjTocFirstUrl(bookUrl)
+        var firstHtml = fetchHtml(firstUrl)
+        var all = collectXszjToc(firstUrl, firstHtml)
+        if (all.isEmpty()) {
+            // 部分書本本身沒有章節，網站會導向「同名小說章節目錄」（章節實際掛在另一個書號下）
+            val altUrl = parser.parseXszjAltTocUrl(firstHtml, firstUrl)
+            if (altUrl != null && altUrl != firstUrl) {
+                AppLog.log(context, "章節目錄轉向", "$firstUrl -> $altUrl")
+                firstUrl = altUrl
+                firstHtml = fetchHtml(altUrl)
+                all = collectXszjToc(firstUrl, firstHtml)
             }
         }
         if (all.isEmpty()) return detail
         return detail.copy(chapters = all.mapIndexed { i, c -> c.copy(index = i) })
+    }
+
+    /** 抓取 xszj 所有目錄分頁並合併（頁與頁之間稍作間隔，避免被網站限流） */
+    private fun collectXszjToc(firstUrl: String, firstHtml: String): List<com.novelreader.app.data.parser.ParsedChapterInfo> {
+        val pageUrls = parser.parseXszjTocPageUrls(firstHtml, firstUrl)
+        val seen = mutableSetOf<String>()
+        val all = mutableListOf<com.novelreader.app.data.parser.ParsedChapterInfo>()
+        for (pageUrl in pageUrls) {
+            val pageHtml = if (pageUrl == firstUrl) {
+                firstHtml
+            } else {
+                Thread.sleep(700)
+                fetchHtml(pageUrl)
+            }
+            for (c in parser.parseXszjTocPage(pageHtml, pageUrl)) {
+                if (seen.add(c.url)) all.add(c)
+            }
+        }
+        return all
     }
 
     /**

@@ -190,6 +190,14 @@ class UniversalNovelParser {
         return urls.ifEmpty { listOf(tocUrl) }
     }
 
+    /** 目錄頁出現「章節不全？查看同名小說章節目錄」時，回傳另一個書號的目錄網址 */
+    fun parseXszjAltTocUrl(html: String, tocUrl: String): String? {
+        val doc = Jsoup.parse(html, tocUrl)
+        val link = doc.select("section[aria-labelledby=toc-title] p a[href*=/cs/]")
+            .firstOrNull { it.text().contains("同名") } ?: return null
+        return link.attr("abs:href").ifBlank { null }
+    }
+
     fun parseXszjTocPage(html: String, tocUrl: String): List<ParsedChapterInfo> {
         val doc = Jsoup.parse(html, tocUrl)
         return doc.select("section[aria-labelledby=toc-title] ol li a[href*=/c/]").mapNotNull { a ->
