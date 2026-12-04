@@ -11,6 +11,7 @@ import com.novelreader.app.data.local.NovelEntity
 import com.novelreader.app.data.parser.UniversalNovelParser
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import com.novelreader.app.utils.AppLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.security.MessageDigest
@@ -100,6 +101,16 @@ class NovelRepository(private val context: Context) {
     }
 
     private suspend fun fetchAndSaveChapter(novelId: String, chapter: ChapterEntity): Result<Unit> {
+        val result = fetchAndSaveChapterImpl(novelId, chapter)
+        result.exceptionOrNull()?.let { e ->
+            if (e !is kotlinx.coroutines.CancellationException) {
+                AppLog.log(context, "章節下載失敗", "${chapter.title} (${chapter.url}) ${e::class.java.simpleName}: ${e.message}")
+            }
+        }
+        return result
+    }
+
+    private suspend fun fetchAndSaveChapterImpl(novelId: String, chapter: ChapterEntity): Result<Unit> {
         var lastException: Throwable? = null
         val maxAttempts = 3
 
@@ -267,8 +278,10 @@ class NovelRepository(private val context: Context) {
                 }
             }
 
+            AppLog.log(context, "同步完成", "${novel.title}, 新增=$totalNew")
             Result.success(totalNew)
         } catch (e: Exception) {
+            AppLog.log(context, "同步失敗", "novel=$novelId, ${e::class.java.simpleName}: ${e.message}")
             Result.failure(e)
         }
     }
@@ -329,6 +342,7 @@ class NovelRepository(private val context: Context) {
     suspend fun autoSyncOngoingNovels(minIntervalMs: Long = 30 * 60 * 1000L): Int = withContext(Dispatchers.IO) {
         var totalNew = 0
         val now = System.currentTimeMillis()
+        AppLog.log(context, "自動更新", "開始檢查連載小說")
         for (novel in novelDao.getAllNovelsList()) {
             if (isFinished(novel.id)) continue
             val last = syncPrefs.getLong("last_sync_${novel.id}", 0L)
@@ -434,6 +448,7 @@ class NovelRepository(private val context: Context) {
             val detail = detailOrNull
             if (detail == null || detail.chapters.isEmpty()) {
                 val reason = failure?.message?.let { "（$it）" } ?: ""
+                AppLog.log(context, "匯入失敗", "url=$rawUrl, html=${htmlContent?.length ?: 0}字, 原因=${failure?.message ?: "解析不到章節"}")
                 return@withContext Result.failure(IllegalStateException("找不到章節清單$reason，請確認網址或透過內建瀏覽器驗證後匯入"))
             }
 
@@ -519,8 +534,10 @@ class NovelRepository(private val context: Context) {
                 chapterDao.insertChapters(chapterEntities)
             }
 
+            AppLog.log(context, "匯入成功", "${finalNovel.title}, 章節=${detail.chapters.size}, url=$url")
             Result.success(finalNovel)
         } catch (e: Exception) {
+            AppLog.log(context, "匯入例外", "url=$rawUrl, ${e::class.java.simpleName}: ${e.message}")
             Result.failure(e)
         }
     }

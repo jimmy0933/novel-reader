@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,6 +37,7 @@ fun BookshelfScreen(
     onReadNovel: (String, Int) -> Unit,
     onAddClick: () -> Unit,
     onOpenWebClick: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onDownloadAll: (String) -> Unit,
     onDeleteNovel: (NovelEntity) -> Unit
 ) {
@@ -93,6 +95,9 @@ fun BookshelfScreen(
                         }
                         IconButton(onClick = onAddClick) {
                             Icon(Icons.Default.Add, contentDescription = "輸入網址新增書籍")
+                        }
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Default.Settings, contentDescription = "設定與診斷記錄")
                         }
                     }
                 )

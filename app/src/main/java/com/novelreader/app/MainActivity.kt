@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onAddClick = { showAddDialog = true },
                             onOpenWebClick = { navController.navigate("web_browser") },
+                            onOpenSettings = { navController.navigate("settings") },
                             onDownloadAll = { novelId -> startDownload(novelId) },
                             onDeleteNovel = { novel ->
                                 lifecycleScope.launch {
@@ -191,6 +192,11 @@ class MainActivity : ComponentActivity() {
                                 onBack = { navController.popBackStack() }
                             )
                         }
+                    }
+
+                    // 設定與診斷記錄
+                    composable("settings") {
+                        SettingsScreen(onBack = { navController.popBackStack() })
                     }
 
                     // 4. 內建瀏覽器
