@@ -417,6 +417,7 @@ class NovelRepository(private val context: Context) {
      */
     private fun loadFullDetail(html: String, url: String): com.novelreader.app.data.parser.ParsedNovelDetail {
         val detail = parser.parseNovelDetail(html, url)
+        parser.ixdzsBookUrl(url)?.let { ixBookUrl -> return loadIxdzsToc(detail, ixBookUrl) }
         val bookUrl = parser.xszjBookUrl(url) ?: return detail
 
         var firstUrl = parser.xszjTocFirstUrl(bookUrl)
@@ -434,6 +435,39 @@ class NovelRepository(private val context: Context) {
         }
         if (all.isEmpty()) return detail
         return detail.copy(chapters = all.mapIndexed { i, c -> c.copy(index = i) })
+    }
+
+    /** 愛下電子書：書頁只列部分章節，完整目錄以 POST /novel/clist/ (bid=書號) 取得 JSON */
+    private fun loadIxdzsToc(
+        detail: com.novelreader.app.data.parser.ParsedNovelDetail,
+        bookUrl: String
+    ): com.novelreader.app.data.parser.ParsedNovelDetail {
+        val bid = parser.ixdzsBookId(bookUrl) ?: return detail
+        val apiUrl = parser.ixdzsTocApiUrl(bookUrl)
+        return try {
+            val builder = Request.Builder()
+                .url(apiUrl)
+                .post(okhttp3.FormBody.Builder().add("bid", bid).build())
+                .header("User-Agent", browserUserAgent)
+                .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Referer", bookUrl)
+            browserCookies(bookUrl)?.let { builder.header("Cookie", it) }
+            val body = httpClient.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $apiUrl")
+                response.body?.string().orEmpty()
+            }
+            val chapters = parser.parseIxdzsToc(body, bookUrl)
+            if (chapters.isEmpty()) {
+                AppLog.log(context, "ixdzs 目錄解析失敗", "url=$apiUrl, 回應前 300 字=${body.take(300)}")
+                detail
+            } else {
+                detail.copy(chapters = chapters)
+            }
+        } catch (e: Exception) {
+            AppLog.log(context, "ixdzs 目錄讀取失敗", "url=$apiUrl, ${e::class.java.simpleName}: ${e.message}")
+            detail
+        }
     }
 
     /** 抓取 xszj 所有目錄分頁並合併（頁與頁之間稍作間隔，避免被網站限流） */
@@ -460,12 +494,15 @@ class NovelRepository(private val context: Context) {
      */
     suspend fun importNovelFromUrl(rawUrl: String, htmlContent: String? = null): Result<NovelEntity> = withContext(Dispatchers.IO) {
         try {
-            val url = parser.xszjBookUrl(rawUrl) ?: rawUrl
+            val url = parser.xszjBookUrl(rawUrl) ?: parser.ixdzsBookUrl(rawUrl) ?: rawUrl
 
             var detailOrNull: com.novelreader.app.data.parser.ParsedNovelDetail? = null
             var failure: Throwable? = null
             try {
-                val html = if (!htmlContent.isNullOrBlank() && url == rawUrl) htmlContent else fetchHtml(url)
+                // ixdzs 書頁網址可能帶不同結尾（/read/123、/read/123/），只要不是章節頁就直接用瀏覽器內容
+                val sameBookPage = url == rawUrl ||
+                    (parser.isIxdzs(rawUrl) && !Regex("/p\\d+\\.html").containsMatchIn(rawUrl))
+                val html = if (!htmlContent.isNullOrBlank() && sameBookPage) htmlContent else fetchHtml(url)
                 detailOrNull = loadFullDetail(html, url)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e

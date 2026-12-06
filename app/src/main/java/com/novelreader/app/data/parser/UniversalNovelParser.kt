@@ -30,6 +30,9 @@ class UniversalNovelParser {
         if (isXszj(baseUrl) && doc.selectFirst("section[aria-labelledby=sec-intro]") != null) {
             return parseXszjDetail(doc)
         }
+        if (isIxdzs(baseUrl)) {
+            parseIxdzsDetail(doc)?.let { return it }
+        }
 
         // 1. 解析標題 (嘗試常見 meta 或 h1/標題選擇器)
         val title = doc.selectFirst("meta[property=og:title]")?.attr("content")
@@ -234,6 +237,92 @@ class UniversalNovelParser {
         return ParsedNovelDetail(title, author, cover, intro, chapters, parseFinishedStatus(doc))
     }
 
+    // ---------- 愛下電子書 (ixdzs.tw / ixdzs8.com …) ----------
+
+    fun isIxdzs(url: String): Boolean {
+        val host = try { java.net.URI(url).host } catch (e: Exception) { null } ?: return false
+        return host.contains("ixdzs")
+    }
+
+    /** 從 ixdzs 任何頁面網址（書頁 /read/{id}/、章節 /read/{id}/p{n}.html）取得書號 */
+    fun ixdzsBookId(url: String): String? {
+        if (!isIxdzs(url)) return null
+        return Regex("/read/(\\d+)").find(url)?.groupValues?.get(1)
+    }
+
+    /** 標準書頁網址（保留使用者用的網域，例如 ixdzs.tw） */
+    fun ixdzsBookUrl(url: String): String? {
+        val id = ixdzsBookId(url) ?: return null
+        val uri = java.net.URI(url)
+        return "${uri.scheme ?: "https"}://${uri.host}/read/$id/"
+    }
+
+    /** 完整目錄由 POST {host}/novel/clist/ (bid=書號) 取得 JSON */
+    fun ixdzsTocApiUrl(bookUrl: String): String {
+        val uri = java.net.URI(bookUrl)
+        return "${uri.scheme ?: "https"}://${uri.host}/novel/clist/"
+    }
+
+    /**
+     * 解析 clist 回傳的 JSON：{"rs":200,"data":[{"ordernum":1,"title":"…","ctype":"0"},…]}
+     * ctype=1 為分卷標題，不是章節；章節網址為 /read/{id}/p{ordernum}.html
+     */
+    fun parseIxdzsToc(json: String, bookUrl: String): List<ParsedChapterInfo> {
+        val id = ixdzsBookId(bookUrl) ?: return emptyList()
+        val uri = java.net.URI(bookUrl)
+        val base = "${uri.scheme ?: "https"}://${uri.host}/read/$id/"
+        val data = try {
+            val root = org.json.JSONObject(json.trim())
+            root.optJSONArray("data") ?: return emptyList()
+        } catch (e: Exception) {
+            try { org.json.JSONArray(json.trim()) } catch (e2: Exception) { return emptyList() }
+        }
+        val result = mutableListOf<ParsedChapterInfo>()
+        val seen = mutableSetOf<String>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            if (item.optString("ctype") == "1") continue
+            val order = item.optString("ordernum").ifBlank { item.optString("orderNum") }.trim()
+            val title = item.optString("title").trim()
+            if (order.isBlank() || title.isBlank()) continue
+            val url = "${base}p$order.html"
+            if (seen.add(url)) result.add(ParsedChapterInfo(title, url, result.size))
+        }
+        return result
+    }
+
+    private fun parseIxdzsDetail(doc: Document): ParsedNovelDetail? {
+        fun meta(p: String) = doc.selectFirst("meta[property=$p]")?.attr("content")?.trim().orEmpty()
+        val title = meta("og:novel:book_name").ifBlank { doc.selectFirst(".n-text h1, h1")?.text()?.trim().orEmpty() }
+        if (title.isBlank()) return null
+        val author = meta("og:novel:author").ifBlank { doc.selectFirst("a.bauthor, .n-text a[href*=author]")?.text()?.trim().orEmpty() }
+            .ifBlank { "未知作者" }
+        val cover = meta("og:image").ifBlank { doc.selectFirst(".n-img img, .fix-img img")?.attr("abs:src").orEmpty() }
+        val intro = meta("og:description").ifBlank { doc.selectFirst("#intro, .intro, .n-intro")?.text()?.trim().orEmpty() }
+        // 書頁通常只列最新幾章，完整目錄由 clist API 取得；這裡只當備援
+        val bookId = ixdzsBookId(doc.location())
+        val seen = mutableSetOf<String>()
+        val chapters = doc.select("a[href~=/read/\\d+/p\\d+\\.html]").mapNotNull { a ->
+            val href = a.attr("abs:href")
+            val text = a.text().trim()
+            if (href.isBlank() || (bookId != null && !href.contains("/read/$bookId/")) || text.isBlank() || text.contains("開始閱讀") || text.contains("开始阅读") || !seen.add(href)) null
+            else ParsedChapterInfo(text, href, 0)
+        }.sortedBy { Regex("/p(\\d+)\\.html").find(it.url)?.groupValues?.get(1)?.toLongOrNull() ?: Long.MAX_VALUE }
+            .mapIndexed { i, c -> c.copy(index = i) }
+        return ParsedNovelDetail(cleanTitle(title), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
+    }
+
+    /** ixdzs 章節正文在 article.page-content 的 section 內，每段一個 <p> */
+    fun parseIxdzsChapterContent(html: String): String {
+        val doc = Jsoup.parse(html)
+        val container = doc.selectFirst(".page-content section") ?: doc.selectFirst(".page-content") ?: return ""
+        container.select("script, style, .abg, .ad, ins, h1, h3").remove()
+        val paragraphs = container.select("p").map { it.text().trim() }
+            .filter { it.isNotBlank() && !it.contains("ixdzs", ignoreCase = true) && !it.contains("愛下電子書") && !it.contains("爱下电子书") }
+        return if (paragraphs.isNotEmpty()) paragraphs.joinToString("\n\n")
+        else container.wholeText().lines().map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n\n")
+    }
+
     /** 由 og:novel:status 判斷連載狀態（如 連載 / 连载 / 完結 / 完结 / 完本） */
     private fun parseFinishedStatus(doc: Document): Boolean? {
         val status = doc.selectFirst("meta[property=og:novel:status]")?.attr("content")?.trim().orEmpty()
@@ -256,6 +345,10 @@ class UniversalNovelParser {
      * 從章節內文頁面 HTML 擷取小說純文字內容
      */
     fun parseChapterContent(html: String): String {
+        if (html.contains("page-content")) {
+            val ix = parseIxdzsChapterContent(html)
+            if (ix.isNotBlank()) return ix
+        }
         val doc: Document = Jsoup.parse(html)
 
         // 移除常見的廣告、腳本、導航干擾標籤

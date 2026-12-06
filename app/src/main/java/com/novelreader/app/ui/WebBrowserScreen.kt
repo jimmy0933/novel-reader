@@ -22,6 +22,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 /** 內建瀏覽器的主頁清單，可在右上角「首頁」圖示切換 */
 val BROWSER_HOME_SITES = listOf(
     "小說之家 (xszj.org)" to "https://m.xszj.org/",
+    "愛下電子書 (ixdzs.tw)" to "https://ixdzs.tw/",
     "CZBooks" to "https://czbooks.net"
 )
 
@@ -85,6 +86,20 @@ fun WebBrowserScreen(
                                     }
                                 )
                             }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("複製此頁原始碼（回報網站問題用）") },
+                                onClick = {
+                                    homeMenuOpen = false
+                                    webViewInstance?.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                                        val html = "<!-- $currentUrl -->\n" + unescapeJsonString(raw ?: "")
+                                            .replace("\\u003C", "<").replace("\\u003E", ">").replace("\\u0026", "&")
+                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText("page source", html))
+                                        android.widget.Toast.makeText(context, "已複製原始碼（${html.length} 字），可直接貼給 Claude", android.widget.Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            )
                         }
                     }
                     IconButton(onClick = {
