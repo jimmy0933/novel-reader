@@ -23,6 +23,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 val BROWSER_HOME_SITES = listOf(
     "小說之家 (xszj.org)" to "https://m.xszj.org/",
     "愛下電子書 (ixdzs.tw)" to "https://ixdzs.tw/",
+    "稷下書院 (novel543.com)" to "https://www.novel543.com/",
     "CZBooks" to "https://czbooks.net"
 )
 

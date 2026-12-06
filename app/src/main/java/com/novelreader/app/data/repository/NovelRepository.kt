@@ -165,14 +165,18 @@ class NovelRepository(private val context: Context) {
                     }
 
                     var content = parser.parseChapterContent(html)
-                    if (content.isNotBlank() && parser.isXszj(chapter.url)) {
-                        // 小說之家長章節分頁（?page=N），逐頁抓取後合併
+                    val paged = parser.isXszj(chapter.url) || parser.isNovel543(chapter.url)
+                    if (content.isNotBlank() && paged) {
+                        // 長章節分頁（小說之家 ?page=N、稷下書院 {章}_N.html），逐頁抓取後合併
                         val parts = mutableListOf(content)
                         var pageUrl = chapter.url
                         var pageHtml = html
                         var pages = 1
+                        val visited = mutableSetOf(chapter.url)
                         while (pages < 100) {
-                            val nextUrl = parser.parseXszjNextPageUrl(pageHtml, pageUrl) ?: break
+                            val nextUrl = (if (parser.isXszj(chapter.url)) parser.parseXszjNextPageUrl(pageHtml, pageUrl)
+                                else parser.parseNovel543NextPageUrl(pageHtml, pageUrl, chapter.url)) ?: break
+                            if (!visited.add(nextUrl)) break
                             pageHtml = fetchHtml(nextUrl)
                             pageUrl = nextUrl
                             val part = parser.parseChapterContent(pageHtml)
@@ -418,6 +422,19 @@ class NovelRepository(private val context: Context) {
     private fun loadFullDetail(html: String, url: String): com.novelreader.app.data.parser.ParsedNovelDetail {
         val detail = parser.parseNovelDetail(html, url)
         parser.ixdzsBookUrl(url)?.let { ixBookUrl -> return loadIxdzsToc(detail, ixBookUrl) }
+        parser.novel543BookUrl(url)?.let { bookUrl543 ->
+            val tocUrl = parser.novel543TocUrl(bookUrl543)
+            return try {
+                val toc = parser.parseNovel543Toc(fetchHtml(tocUrl), tocUrl)
+                if (toc.isEmpty()) {
+                    AppLog.log(context, "novel543 目錄解析失敗", "url=$tocUrl")
+                    detail
+                } else detail.copy(chapters = toc)
+            } catch (e: Exception) {
+                AppLog.log(context, "novel543 目錄讀取失敗", "url=$tocUrl, ${e::class.java.simpleName}: ${e.message}")
+                detail
+            }
+        }
         val bookUrl = parser.xszjBookUrl(url) ?: return detail
 
         var firstUrl = parser.xszjTocFirstUrl(bookUrl)
@@ -494,14 +511,15 @@ class NovelRepository(private val context: Context) {
      */
     suspend fun importNovelFromUrl(rawUrl: String, htmlContent: String? = null): Result<NovelEntity> = withContext(Dispatchers.IO) {
         try {
-            val url = parser.xszjBookUrl(rawUrl) ?: parser.ixdzsBookUrl(rawUrl) ?: rawUrl
+            val url = parser.xszjBookUrl(rawUrl) ?: parser.ixdzsBookUrl(rawUrl) ?: parser.novel543BookUrl(rawUrl) ?: rawUrl
 
             var detailOrNull: com.novelreader.app.data.parser.ParsedNovelDetail? = null
             var failure: Throwable? = null
             try {
                 // ixdzs 書頁網址可能帶不同結尾（/read/123、/read/123/），只要不是章節頁就直接用瀏覽器內容
                 val sameBookPage = url == rawUrl ||
-                    (parser.isIxdzs(rawUrl) && !Regex("/p\\d+\\.html").containsMatchIn(rawUrl))
+                    (parser.isIxdzs(rawUrl) && !Regex("/p\\d+\\.html").containsMatchIn(rawUrl)) ||
+                    (parser.isNovel543(rawUrl) && url.trimEnd('/') == rawUrl.substringBefore('?').trimEnd('/'))
                 val html = if (!htmlContent.isNullOrBlank() && sameBookPage) htmlContent else fetchHtml(url)
                 detailOrNull = loadFullDetail(html, url)
             } catch (e: Exception) {

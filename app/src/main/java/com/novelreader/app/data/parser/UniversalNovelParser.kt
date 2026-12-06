@@ -33,9 +33,13 @@ class UniversalNovelParser {
         if (isIxdzs(baseUrl)) {
             parseIxdzsDetail(doc)?.let { return it }
         }
+        if (isNovel543(baseUrl)) {
+            parseNovel543Detail(doc)?.let { return it }
+        }
 
         // 1. 解析標題 (嘗試常見 meta 或 h1/標題選擇器)
-        val title = doc.selectFirst("meta[property=og:title]")?.attr("content")
+        val title = doc.selectFirst("meta[property=og:novel:book_name]")?.attr("content")?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")
             ?: doc.selectFirst("h1, .novel-title, .title, .name")?.text()
             ?: doc.title()
 
@@ -235,6 +239,83 @@ class UniversalNovelParser {
             if (href.isBlank() || text.isBlank() || !seen.add(href)) null else ParsedChapterInfo(text, href, 0)
         }.mapIndexed { i, c -> c.copy(index = i) }
         return ParsedNovelDetail(title, author, cover, intro, chapters, parseFinishedStatus(doc))
+    }
+
+    // ---------- 稷下書院 (novel543.com) ----------
+
+    fun isNovel543(url: String): Boolean {
+        val host = try { java.net.URI(url).host } catch (e: Exception) { null } ?: return false
+        return host.contains("novel543")
+    }
+
+    /** 書號為網址第一段，例如 https://www.novel543.com/0621671753/ 、…/0621671753/dir 、…/0621671753/8096_1.html */
+    fun novel543BookId(url: String): String? {
+        if (!isNovel543(url)) return null
+        val path = try { java.net.URI(url).path.orEmpty() } catch (e: Exception) { return null }
+        val first = path.trim('/').substringBefore('/')
+        return first.takeIf { Regex("\\d{5,}").matches(it) }
+    }
+
+    fun novel543BookUrl(url: String): String? {
+        val id = novel543BookId(url) ?: return null
+        val uri = java.net.URI(url)
+        return "${uri.scheme ?: "https"}://${uri.host}/$id/"
+    }
+
+    /** 完整目錄頁 /{id}/dir */
+    fun novel543TocUrl(bookUrl: String): String = bookUrl.trimEnd('/') + "/dir"
+
+    /** 目錄頁的章節在 .chaplist 內；可能有「最新章節」與「全部章節」兩區，取連結最多的那一區 */
+    fun parseNovel543Toc(html: String, tocUrl: String): List<ParsedChapterInfo> {
+        val doc = Jsoup.parse(html, tocUrl)
+        val id = novel543BookId(tocUrl)
+        fun chapterLinks(root: org.jsoup.nodes.Element): List<ParsedChapterInfo> {
+            val seen = mutableSetOf<String>()
+            return root.select("a[href]").mapNotNull { a ->
+                val href = a.attr("abs:href").substringBefore('#')
+                val text = a.text().trim()
+                val ok = href.isNotBlank() && text.isNotBlank() && href.endsWith(".html") &&
+                    (id == null || href.contains("/$id/"))
+                if (ok && seen.add(href)) ParsedChapterInfo(text, href, 0) else null
+            }
+        }
+        val best = doc.select(".chaplist").map { chapterLinks(it) }.maxByOrNull { it.size }
+            ?.takeIf { it.isNotEmpty() }
+            ?: chapterLinks(doc.body() ?: return emptyList())
+        return best.mapIndexed { i, c -> c.copy(index = i) }
+    }
+
+    /**
+     * novel543 的章節常分成多頁：8096_1.html → 8096_1_2.html → …
+     * 下一頁連結檔名以本章檔名開頭（{本章}_N.html）才算同一章，否則代表已到下一章。
+     */
+    fun parseNovel543NextPageUrl(html: String, pageUrl: String, chapterUrl: String): String? {
+        val doc = Jsoup.parse(html, pageUrl)
+        val stem = chapterUrl.substringBefore('?').substringAfterLast('/').removeSuffix(".html")
+        if (stem.isBlank()) return null
+        val pattern = Regex("^" + Regex.escape(stem) + "_(\\d+)\\.html$")
+        val current = pattern.find(pageUrl.substringBefore('?').substringAfterLast('/'))?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        for (a in doc.select("a[href]")) {
+            val href = a.attr("abs:href").substringBefore('#')
+            val n = pattern.find(href.substringBefore('?').substringAfterLast('/'))?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            if (n == current + 1) return href
+        }
+        return null
+    }
+
+    private fun parseNovel543Detail(doc: Document): ParsedNovelDetail? {
+        fun meta(p: String) = doc.selectFirst("meta[property=$p]")?.attr("content")?.trim().orEmpty()
+        val title = meta("og:novel:book_name").ifBlank { doc.selectFirst("h1")?.text()?.trim().orEmpty() }
+        if (title.isBlank()) return null
+        val author = meta("og:novel:author").ifBlank { doc.selectFirst(".author, a[href*=author]")?.text()?.trim().orEmpty() }
+            .ifBlank { "未知作者" }
+        val cover = meta("og:image").ifBlank { doc.selectFirst(".cover img, img[alt]")?.attr("abs:src").orEmpty() }
+        val intro = meta("og:description").ifBlank { doc.selectFirst(".intro, .description")?.text()?.trim().orEmpty() }
+        // 書頁通常只列最新章節，完整目錄另抓 /dir；這裡只當備援
+        val chapters = parseNovel543Toc(doc.outerHtml(), doc.location())
+            .filter { !it.title.contains("目錄") && !it.title.contains("目录") }
+            .mapIndexed { i, c -> c.copy(index = i) }
+        return ParsedNovelDetail(cleanTitle(title), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
     }
 
     // ---------- 愛下電子書 (ixdzs.tw / ixdzs8.com …) ----------
