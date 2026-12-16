@@ -83,11 +83,9 @@ fun ReaderScreen(
         }
     }
 
-    val onChapterFinishedState by rememberUpdatedState {
-        if (hasNext) {
-            switchChapter(chapterIndex + 1)
-        }
-    }
+    // TTS 讀完本章時呼叫（實際內容在下方 ttsManager 建立後設定，避免互相參照）
+    val autoNextRef = remember { arrayOf<() -> Unit>({}) }
+    val ttsJobRef = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
 
     // 處理當前章節載入、即時下載、閱讀進度更新與背景預載後續 2 章
     LaunchedEffect(novelId, chapterIndex, retryTrigger) {
@@ -156,28 +154,14 @@ fun ReaderScreen(
 
     // 將章節內容按行切分成段落（段落 0 為標題）
     val paragraphs = remember(chapter?.title, chapter?.content, useTraditional) {
-        val list = mutableListOf<String>()
-        if (chapter != null) {
-            val conv: (String) -> String = if (useTraditional) com.novelreader.app.utils.ChineseConverter::toTraditional else { t -> t }
-            list.add(conv(chapter.title))
-            val raw = conv(chapter.content ?: "")
-            val lines = raw.lines().map { it.trim() }.filter { it.isNotBlank() }
-            if (lines.isNotEmpty()) {
-                list.addAll(lines)
-            } else if (chapter.isDownloaded) {
-                list.add("（本章內容為空）")
-            } else {
-                list.add("（尚未下載本章內容，請確認連線或整部下載）")
-            }
-        }
-        list
+        buildReaderParagraphs(chapter, useTraditional)
     }
 
     val ttsManager = remember {
         com.novelreader.app.tts.TtsManager(
             context = context,
             onChapterFinished = {
-                onChapterFinishedState()
+                autoNextRef[0]()
             },
             onParagraphStarted = { _ ->
                 // 由下面的 LaunchedEffect(ttsManager.currentParagraphIndex) 自動滾動
@@ -197,10 +181,59 @@ fun ReaderScreen(
         }
     }
 
-    // 當更換章節時，若正在朗讀則自動朗讀新章節各段落
-    LaunchedEffect(chapter?.chapterIndex, paragraphs) {
-        if (ttsManager.isSpeaking && paragraphs.isNotEmpty()) {
-            ttsManager.speakParagraphs(paragraphs, 0)
+    /**
+     * 朗讀指定章節（從頭）：未下載的章節先下載完成再唸，避免唸到「尚未下載」提示就跳過。
+     * 不依賴畫面重組，鎖屏時也能接續下一章。
+     */
+    fun readChapterAloud(index: Int) {
+        ttsJobRef[0]?.cancel()
+        ttsJobRef[0] = coroutineScope.launch {
+            var ch = repository.getChapter(novelId, index) ?: return@launch
+            if (!ch.isDownloaded || ch.content.isNullOrBlank()) {
+                val result = repository.downloadSingleChapter(novelId, index)
+                if (result.isFailure) {
+                    android.widget.Toast.makeText(context, "第 ${index + 1} 章下載失敗，已停止朗讀", android.widget.Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                ch = repository.getChapter(novelId, index) ?: return@launch
+            }
+            if (chapterIndex != index) return@launch
+            ttsManager.speakParagraphs(buildReaderParagraphs(ch, useTraditional), 0)
+        }
+    }
+
+    // 讀完一章後自動切到下一章並繼續朗讀
+    autoNextRef[0] = {
+        val next = chapterIndex + 1
+        if (chapters.isNotEmpty() && next < chapters.size) {
+            switchChapter(next)
+            readChapterAloud(next)
+        } else {
+            android.widget.Toast.makeText(context, "已讀完最後一章", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val isReadingAloud = ttsManager.isSpeaking
+
+    /** 換章；若正在朗讀，新章節從頭接著唸 */
+    fun goToChapter(index: Int) {
+        val reading = ttsManager.isSpeaking || ttsJobRef[0]?.isActive == true
+        switchChapter(index)
+        if (reading) {
+            ttsManager.stop()
+            readChapterAloud(index)
+        }
+    }
+
+    fun toggleReadAloud() {
+        if (ttsManager.isSpeaking || ttsJobRef[0]?.isActive == true) {
+            ttsJobRef[0]?.cancel()
+            ttsManager.stop()
+        } else if (chapter != null && chapter.isDownloaded && !chapter.content.isNullOrBlank()) {
+            val currentVisibleIdx = lazyListState.firstVisibleItemIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
+            ttsManager.speakParagraphs(paragraphs, currentVisibleIdx)
+        } else {
+            readChapterAloud(chapterIndex)
         }
     }
 
@@ -285,7 +318,7 @@ fun ReaderScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(
-                        onClick = { if (hasPrevious) switchChapter(chapterIndex - 1) },
+                        onClick = { if (hasPrevious) goToChapter(chapterIndex - 1) },
                         enabled = hasPrevious,
                         colors = ButtonDefaults.textButtonColors(
                             contentColor = if (isNightMode) Color(0xFF90CAF9) else MaterialTheme.colorScheme.primary,
@@ -304,12 +337,20 @@ fun ReaderScreen(
                         Icon(Icons.Default.Settings, contentDescription = "設定")
                     }
 
+                    IconButton(onClick = { toggleReadAloud() }) {
+                        Icon(
+                            if (isReadingAloud) Icons.Default.StopCircle else Icons.Default.RecordVoiceOver,
+                            contentDescription = if (isReadingAloud) "停止朗讀" else "朗讀",
+                            tint = if (isReadingAloud) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                        )
+                    }
+
                     IconButton(onClick = { updateNightMode(!isNightMode) }) {
                         Icon(if (isNightMode) Icons.Default.LightMode else Icons.Default.DarkMode, contentDescription = "切換夜間模式")
                     }
 
                     TextButton(
-                        onClick = { if (hasNext) switchChapter(chapterIndex + 1) },
+                        onClick = { if (hasNext) goToChapter(chapterIndex + 1) },
                         enabled = hasNext,
                         colors = ButtonDefaults.textButtonColors(
                             contentColor = if (isNightMode) Color(0xFF90CAF9) else MaterialTheme.colorScheme.primary,
@@ -386,7 +427,7 @@ fun ReaderScreen(
                             Text("重試下載")
                         }
                         if (hasPrevious) {
-                            OutlinedButton(onClick = { switchChapter(chapterIndex - 1) }) {
+                            OutlinedButton(onClick = { goToChapter(chapterIndex - 1) }) {
                                 Text("返回上一章")
                             }
                         }
@@ -484,7 +525,7 @@ fun ReaderScreen(
                         ) {
                             if (hasNext) {
                                 Button(
-                                    onClick = { switchChapter(chapterIndex + 1) },
+                                    onClick = { goToChapter(chapterIndex + 1) },
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                                 ) {
                                     Text("進入下一章")
@@ -630,28 +671,6 @@ fun ReaderScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        FilledTonalButton(
-                            onClick = {
-                                if (ttsManager.isSpeaking) {
-                                    ttsManager.stop()
-                                } else {
-                                    if (paragraphs.isNotEmpty()) {
-                                        val currentVisibleIdx = lazyListState.firstVisibleItemIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-                                        ttsManager.speakParagraphs(paragraphs, currentVisibleIdx)
-                                    } else {
-                                        android.widget.Toast.makeText(context, "本章尚無內容可朗讀，請先下載！", android.widget.Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        ) {
-                            Icon(
-                                if (ttsManager.isSpeaking) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = null
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(if (ttsManager.isSpeaking) "暫停" else "朗讀")
-                        }
-
                         OutlinedButton(
                             onClick = {
                                 val nextRate = when {
@@ -715,4 +734,23 @@ private fun ParagraphItem(
                 horizontal = 4.dp
             )
     )
+}
+
+/** 將章節內容按行切成段落（段落 0 為標題），畫面顯示與語音朗讀共用 */
+private fun buildReaderParagraphs(chapter: ChapterEntity?, useTraditional: Boolean): List<String> {
+    val list = mutableListOf<String>()
+    if (chapter != null) {
+        val conv: (String) -> String = if (useTraditional) com.novelreader.app.utils.ChineseConverter::toTraditional else { t -> t }
+        list.add(conv(chapter.title))
+        val raw = conv(chapter.content ?: "")
+        val lines = raw.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.isNotEmpty()) {
+            list.addAll(lines)
+        } else if (chapter.isDownloaded) {
+            list.add("（本章內容為空）")
+        } else {
+            list.add("（尚未下載本章內容，請確認連線或整部下載）")
+        }
+    }
+    return list
 }

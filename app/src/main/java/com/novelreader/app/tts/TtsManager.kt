@@ -73,7 +73,10 @@ class TtsManager(
                             if (idx != null && idx == currentParagraphs.size - 1) {
                                 isSpeaking = false
                                 currentParagraphIndex = -1
-                                onChapterFinished?.invoke()
+                                // 回到主執行緒再換章，避免在 TTS 執行緒操作畫面狀態
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    onChapterFinished?.invoke()
+                                }
                             }
                         }
                     }
