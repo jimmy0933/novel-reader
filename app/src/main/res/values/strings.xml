@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_now_playing_label">朗讀控制</string>
+    <string name="widget_now_playing_description">顯示正在聽的小說，一鍵播放或暫停朗讀</string>
+</resources>

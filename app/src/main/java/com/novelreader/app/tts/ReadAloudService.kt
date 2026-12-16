@@ -251,6 +251,7 @@ class ReadAloudService : Service() {
             chapterTitle = chapter
             isPlaying = playing
             if (playing) pendingDismiss = false
+            com.novelreader.app.widget.NowPlayingWidget.setPlayback(context, chapter, playing)
             val running = instance
             if (running != null) {
                 running.refresh()
@@ -269,6 +270,7 @@ class ReadAloudService : Service() {
         /** 收起通知並停止服務（離開閱讀頁時呼叫） */
         fun dismiss(context: Context) {
             isPlaying = false
+            com.novelreader.app.widget.NowPlayingWidget.setPlayback(context, null, false)
             val running = instance
             if (running != null) {
                 running.stopSelfAndNotification()

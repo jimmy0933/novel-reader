@@ -37,6 +37,7 @@ fun ReaderScreen(
     novelId: String,
     initialChapterIndex: Int,
     repository: com.novelreader.app.data.repository.NovelRepository,
+    autoReadAloud: Boolean = false,
     onBack: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -90,7 +91,13 @@ fun ReaderScreen(
     val novelTitleRef = remember { arrayOf("") }
     val readAloudChapterTitleRef = remember { arrayOf("") }
     LaunchedEffect(novelId) {
-        novelTitleRef[0] = repository.getNovelById(novelId)?.title.orEmpty()
+        val novel = repository.getNovelById(novelId)
+        novelTitleRef[0] = novel?.title.orEmpty()
+        if (novel != null) {
+            com.novelreader.app.widget.NowPlayingWidget.setCurrentNovel(
+                context, novelId, novel.title, novel.lastReadChapterTitle
+            )
+        }
     }
     fun notifyReadAloud(playing: Boolean, chapterTitle: String? = null) {
         if (chapterTitle != null) readAloudChapterTitleRef[0] = chapterTitle
@@ -200,7 +207,7 @@ fun ReaderScreen(
      * 朗讀指定章節（從頭）：未下載的章節先下載完成再唸，避免唸到「尚未下載」提示就跳過。
      * 不依賴畫面重組，鎖屏時也能接續下一章。
      */
-    fun readChapterAloud(index: Int) {
+    fun readChapterAloud(index: Int, startParagraph: Int = 0) {
         ttsJobRef[0]?.cancel()
         ttsJobRef[0] = coroutineScope.launch {
             var ch = repository.getChapter(novelId, index) ?: return@launch
@@ -215,7 +222,8 @@ fun ReaderScreen(
                 ch = repository.getChapter(novelId, index) ?: return@launch
             }
             if (chapterIndex != index) return@launch
-            ttsManager.speakParagraphs(buildReaderParagraphs(ch, useTraditional), 0)
+            val list = buildReaderParagraphs(ch, useTraditional)
+            ttsManager.speakParagraphs(list, startParagraph.coerceIn(0, (list.size - 1).coerceAtLeast(0)))
         }
     }
 
@@ -284,7 +292,15 @@ fun ReaderScreen(
             }
         }
     }
-    SideEffect { com.novelreader.app.tts.ReadAloudService.listener = readAloudListener }
+    LaunchedEffect(Unit) {
+        com.novelreader.app.tts.ReadAloudService.listener = readAloudListener
+        // 閱讀頁開著時，桌面小工具的按鈕改為直接控制朗讀
+        com.novelreader.app.widget.NowPlayingWidget.refresh(context)
+        // 從桌面小工具按播放進來：從上次閱讀的位置開始朗讀
+        if (autoReadAloud) {
+            readChapterAloud(chapterIndex, prefs.getInt("pos_${novelId}_${chapterIndex}", 0))
+        }
+    }
 
     // 當 TTS 唸到某一行時，自動滾動到該行
     LaunchedEffect(ttsManager.currentParagraphIndex) {

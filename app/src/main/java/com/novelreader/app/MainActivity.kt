@@ -21,6 +21,19 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    /** 桌面小工具要求開啟的小說（novelId 與是否自動朗讀） */
+    private var widgetRequest by mutableStateOf<Pair<String, Boolean>?>(null)
+
+    private fun handleWidgetIntent(intent: android.content.Intent?) {
+        val id = intent?.getStringExtra(com.novelreader.app.widget.NowPlayingWidget.EXTRA_NOVEL_ID) ?: return
+        widgetRequest = id to intent.getBooleanExtra(com.novelreader.app.widget.NowPlayingWidget.EXTRA_AUTO_READ, false)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        handleWidgetIntent(intent)
+    }
+
     private val notificationPermissionLauncher =
         registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { }
 
@@ -47,6 +60,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) handleWidgetIntent(intent)
 
         // Android 13+ 需要通知權限才能顯示背景下載通知
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -82,6 +96,20 @@ class MainActivity : ComponentActivity() {
                     // 首次下載時提示關閉電池最佳化，讓鎖屏後下載不被系統中斷
                     if (!isIgnoringBatteryOptimizations() && !appPrefs.getBoolean("battery_prompted", false)) {
                         showBatteryDialog = true
+                    }
+                }
+
+                LaunchedEffect(widgetRequest) {
+                    val (id, autoRead) = widgetRequest ?: return@LaunchedEffect
+                    widgetRequest = null
+                    val current = navController.currentBackStackEntry
+                    val sameReaderOpen = current?.destination?.route?.startsWith("reader/") == true &&
+                        current.arguments?.getString("novelId") == id
+                    // 已在同一本書的閱讀頁（可能正在朗讀）：只要回到前景即可，不重開
+                    if (!sameReaderOpen) {
+                        navController.navigate("reader/$id/-1?autoRead=$autoRead") {
+                            popUpTo("bookshelf")
+                        }
                     }
                 }
 
@@ -164,10 +192,11 @@ class MainActivity : ComponentActivity() {
 
                     // 3. 離線閱讀器
                     composable(
-                        "reader/{novelId}/{chapterIndex}",
+                        "reader/{novelId}/{chapterIndex}?autoRead={autoRead}",
                         arguments = listOf(
                             navArgument("novelId") { type = NavType.StringType },
-                            navArgument("chapterIndex") { type = NavType.IntType }
+                            navArgument("chapterIndex") { type = NavType.IntType },
+                            navArgument("autoRead") { type = NavType.BoolType; defaultValue = false }
                         )
                     ) { backStackEntry ->
                         val novelId = backStackEntry.arguments?.getString("novelId") ?: return@composable
@@ -189,6 +218,7 @@ class MainActivity : ComponentActivity() {
                                 novelId = novelId,
                                 initialChapterIndex = resolvedChapterIndex!!,
                                 repository = repository,
+                                autoReadAloud = backStackEntry.arguments?.getBoolean("autoRead") ?: false,
                                 onBack = { navController.popBackStack() }
                             )
                         }
