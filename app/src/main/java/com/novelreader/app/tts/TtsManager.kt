@@ -166,6 +166,13 @@ class TtsManager(
         }
     }
 
+    /** 從暫停的段落繼續朗讀；沒有可接續的內容時回傳 false */
+    fun resume(): Boolean {
+        if (currentParagraphs.isEmpty() || currentParagraphIndex !in currentParagraphs.indices) return false
+        speakParagraphs(currentParagraphs, currentParagraphIndex)
+        return true
+    }
+
     fun stop() {
         tts?.stop()
         isSpeaking = false

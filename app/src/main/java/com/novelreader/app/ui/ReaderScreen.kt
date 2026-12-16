@@ -86,6 +86,18 @@ fun ReaderScreen(
     // TTS 讀完本章時呼叫（實際內容在下方 ttsManager 建立後設定，避免互相參照）
     val autoNextRef = remember { arrayOf<() -> Unit>({}) }
     val ttsJobRef = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    // 通知列朗讀控制：書名與目前朗讀的章節名稱
+    val novelTitleRef = remember { arrayOf("") }
+    val readAloudChapterTitleRef = remember { arrayOf("") }
+    LaunchedEffect(novelId) {
+        novelTitleRef[0] = repository.getNovelById(novelId)?.title.orEmpty()
+    }
+    fun notifyReadAloud(playing: Boolean, chapterTitle: String? = null) {
+        if (chapterTitle != null) readAloudChapterTitleRef[0] = chapterTitle
+        com.novelreader.app.tts.ReadAloudService.update(
+            context, novelTitleRef[0].ifBlank { "小說閱讀器" }, readAloudChapterTitleRef[0], playing
+        )
+    }
 
     // 處理當前章節載入、即時下載、閱讀進度更新與背景預載後續 2 章
     LaunchedEffect(novelId, chapterIndex, retryTrigger) {
@@ -167,6 +179,7 @@ fun ReaderScreen(
                 // 由下面的 LaunchedEffect(ttsManager.currentParagraphIndex) 自動滾動
             },
             onError = { errMsg ->
+                android.os.Handler(android.os.Looper.getMainLooper()).post { notifyReadAloud(false) }
                 android.widget.Toast.makeText(context, errMsg, android.widget.Toast.LENGTH_LONG).show()
             }
         ).apply {
@@ -177,6 +190,8 @@ fun ReaderScreen(
     // 當離開頁面時停止 TTS 並釋放
     DisposableEffect(Unit) {
         onDispose {
+            com.novelreader.app.tts.ReadAloudService.listener = null
+            com.novelreader.app.tts.ReadAloudService.dismiss(context)
             ttsManager.release()
         }
     }
@@ -189,9 +204,11 @@ fun ReaderScreen(
         ttsJobRef[0]?.cancel()
         ttsJobRef[0] = coroutineScope.launch {
             var ch = repository.getChapter(novelId, index) ?: return@launch
+            notifyReadAloud(true, ch.title)
             if (!ch.isDownloaded || ch.content.isNullOrBlank()) {
                 val result = repository.downloadSingleChapter(novelId, index)
                 if (result.isFailure) {
+                    notifyReadAloud(false)
                     android.widget.Toast.makeText(context, "第 ${index + 1} 章下載失敗，已停止朗讀", android.widget.Toast.LENGTH_LONG).show()
                     return@launch
                 }
@@ -209,6 +226,7 @@ fun ReaderScreen(
             switchChapter(next)
             readChapterAloud(next)
         } else {
+            notifyReadAloud(false)
             android.widget.Toast.makeText(context, "已讀完最後一章", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
@@ -222,20 +240,51 @@ fun ReaderScreen(
         if (reading) {
             ttsManager.stop()
             readChapterAloud(index)
+        } else {
+            // 暫停中換章：通知上的章節名稱跟著更新
+            chapters.find { it.chapterIndex == index }?.let { notifyReadAloud(false, it.title) }
         }
+    }
+
+    fun pauseReadAloud() {
+        ttsJobRef[0]?.cancel()
+        ttsManager.stop()
+        notifyReadAloud(false)
     }
 
     fun toggleReadAloud() {
         if (ttsManager.isSpeaking || ttsJobRef[0]?.isActive == true) {
-            ttsJobRef[0]?.cancel()
-            ttsManager.stop()
+            pauseReadAloud()
         } else if (chapter != null && chapter.isDownloaded && !chapter.content.isNullOrBlank()) {
             val currentVisibleIdx = lazyListState.firstVisibleItemIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
             ttsManager.speakParagraphs(paragraphs, currentVisibleIdx)
+            notifyReadAloud(true, chapter.title)
         } else {
             readChapterAloud(chapterIndex)
         }
     }
+
+    // 通知列 / 鎖定畫面的朗讀按鈕。鎖屏時畫面不會重組，所以只用即時狀態（chapterIndex、ttsManager）
+    val readAloudListener = remember {
+        object : com.novelreader.app.tts.ReadAloudService.Listener {
+            override fun onPlay() {
+                if (ttsManager.isSpeaking || ttsJobRef[0]?.isActive == true) return
+                if (ttsManager.resume()) notifyReadAloud(true) else readChapterAloud(chapterIndex)
+            }
+            override fun onPause() = pauseReadAloud()
+            override fun onNext() {
+                if (chapters.isNotEmpty() && chapterIndex < chapters.size - 1) goToChapter(chapterIndex + 1)
+            }
+            override fun onPrevious() {
+                if (chapterIndex > 0) goToChapter(chapterIndex - 1)
+            }
+            override fun onClose() {
+                ttsJobRef[0]?.cancel()
+                ttsManager.stop()
+            }
+        }
+    }
+    SideEffect { com.novelreader.app.tts.ReadAloudService.listener = readAloudListener }
 
     // 當 TTS 唸到某一行時，自動滾動到該行
     LaunchedEffect(ttsManager.currentParagraphIndex) {
