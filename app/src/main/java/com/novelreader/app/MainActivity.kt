@@ -21,6 +21,11 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /** 離開 App 時正在閱讀的小說；從閱讀頁返回時清除 */
+        private const val KEY_LAST_READER_NOVEL = "last_reader_novel"
+    }
+
     /** 桌面小工具要求開啟的小說（novelId 與是否自動朗讀） */
     private var widgetRequest by mutableStateOf<Pair<String, Boolean>?>(null)
 
@@ -60,7 +65,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) handleWidgetIntent(intent)
+        if (savedInstanceState == null) {
+            handleWidgetIntent(intent)
+            // 按 Home 離開後 App 被系統回收，重新開啟時回到原本在讀的書（章節與段落由閱讀頁自己還原）
+            if (widgetRequest == null) {
+                getSharedPreferences("app_prefs", MODE_PRIVATE).getString(KEY_LAST_READER_NOVEL, null)?.let {
+                    widgetRequest = it to false
+                }
+            }
+        }
 
         // Android 13+ 需要通知權限才能顯示背景下載通知
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -102,6 +115,11 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(widgetRequest) {
                     val (id, autoRead) = widgetRequest ?: return@LaunchedEffect
                     widgetRequest = null
+                    // 書可能已被刪除
+                    if (repository.getNovelById(id) == null) {
+                        appPrefs.edit().remove(KEY_LAST_READER_NOVEL).apply()
+                        return@LaunchedEffect
+                    }
                     val current = navController.currentBackStackEntry
                     val sameReaderOpen = current?.destination?.route?.startsWith("reader/") == true &&
                         current.arguments?.getString("novelId") == id
@@ -214,6 +232,17 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (resolvedChapterIndex != null) {
+                            DisposableEffect(novelId) {
+                                appPrefs.edit().putString(KEY_LAST_READER_NOVEL, novelId).apply()
+                                onDispose {
+                                    // 只有在 App 還在前景時離開閱讀頁（按返回）才清除；
+                                    // 系統回收畫面時保留，下次開 App 直接回到這本書
+                                    val stillReading = navController.currentBackStackEntry?.destination?.route?.startsWith("reader/") == true
+                                    if (!stillReading && this@MainActivity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                                        appPrefs.edit().remove(KEY_LAST_READER_NOVEL).apply()
+                                    }
+                                }
+                            }
                             ReaderScreen(
                                 novelId = novelId,
                                 initialChapterIndex = resolvedChapterIndex!!,
