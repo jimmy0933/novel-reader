@@ -52,6 +52,17 @@ class NowPlayingWidget : AppWidgetProvider() {
         private const val KEY_NOVEL_ID = "novel_id"
         private const val KEY_NOVEL_TITLE = "novel_title"
         private const val KEY_CHAPTER_TITLE = "chapter_title"
+        private const val KEY_BG_OPACITY = "bg_opacity"
+        const val DEFAULT_BG_OPACITY = 90
+
+        /** 背景不透明度（0 = 全透明，100 = 不透明） */
+        fun getBackgroundOpacity(context: Context): Int =
+            prefs(context).getInt(KEY_BG_OPACITY, DEFAULT_BG_OPACITY).coerceIn(0, 100)
+
+        fun setBackgroundOpacity(context: Context, percent: Int) {
+            prefs(context).edit().putInt(KEY_BG_OPACITY, percent.coerceIn(0, 100)).apply()
+            refresh(context)
+        }
 
         /** 是否正在朗讀（只存在記憶體中：App 重啟後一律視為未播放） */
         @Volatile private var playing = false
@@ -103,6 +114,8 @@ class NowPlayingWidget : AppWidgetProvider() {
             val isPlaying = playing && readerOpen
 
             val views = RemoteViews(context.packageName, R.layout.widget_now_playing)
+            val opacity = p.getInt(KEY_BG_OPACITY, DEFAULT_BG_OPACITY).coerceIn(0, 100)
+            views.setInt(R.id.widget_bg, "setImageAlpha", opacity * 255 / 100)
             if (novelId == null || title.isNullOrBlank()) {
                 views.setTextViewText(R.id.widget_title, "小說閱讀器")
                 views.setTextViewText(R.id.widget_subtitle, "尚未閱讀小說")

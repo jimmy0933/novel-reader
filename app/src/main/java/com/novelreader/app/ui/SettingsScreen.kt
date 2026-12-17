@@ -12,7 +12,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.foundation.background
+import kotlin.math.roundToInt
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -60,6 +63,9 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
+            WidgetOpacitySetting()
+            HorizontalDivider(Modifier.padding(vertical = 12.dp))
+
             Text("診斷記錄", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(
@@ -116,5 +122,74 @@ fun SettingsScreen(onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } }
         )
+    }
+}
+
+/** 桌面小工具背景透明度：拖動時即時套用到桌面上的小工具 */
+@Composable
+private fun WidgetOpacitySetting() {
+    val context = LocalContext.current
+    var opacity by remember {
+        mutableStateOf(com.novelreader.app.widget.NowPlayingWidget.getBackgroundOpacity(context).toFloat())
+    }
+    Text("桌面小工具", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(4.dp))
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("背景不透明度", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Text("${opacity.toInt()}%", style = MaterialTheme.typography.bodyMedium)
+    }
+    Slider(
+        value = opacity,
+        onValueChange = { opacity = (it / 5f).roundToInt() * 5f },
+        onValueChangeFinished = {
+            com.novelreader.app.widget.NowPlayingWidget.setBackgroundOpacity(context, opacity.toInt())
+        },
+        valueRange = 0f..100f
+    )
+    // 預覽：模擬放在桌布上的樣子
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .background(
+                androidx.compose.ui.graphics.Brush.horizontalGradient(
+                    listOf(androidx.compose.ui.graphics.Color(0xFF8EC5FC), androidx.compose.ui.graphics.Color(0xFFE0C3FC))
+                ),
+                MaterialTheme.shapes.medium
+            )
+            .padding(8.dp),
+        contentAlignment = androidx.compose.ui.Alignment.CenterStart
+    ) {
+        Row(
+            modifier = Modifier
+                .width(180.dp)
+                .fillMaxHeight()
+                .background(
+                    androidx.compose.ui.graphics.Color(0xFF263238).copy(alpha = opacity / 100f),
+                    androidx.compose.foundation.shape.RoundedCornerShape(20.dp)
+                )
+                .padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Text(
+                "小說書名",
+                color = androidx.compose.ui.graphics.Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .background(androidx.compose.ui.graphics.Color(0xFF4A6572), androidx.compose.foundation.shape.CircleShape),
+                contentAlignment = androidx.compose.ui.Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = androidx.compose.ui.graphics.Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     }
 }
