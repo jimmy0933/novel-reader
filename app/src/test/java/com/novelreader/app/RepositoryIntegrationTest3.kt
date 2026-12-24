@@ -113,7 +113,7 @@ class RepositoryIntegrationTest3 {
         assertTrue(result.isSuccess)
         assertEquals(1, result.getOrNull())
 
-        val dbChapters = db.chapterDao().getChapters(novelId).sortedBy { it.chapterIndex }
+        val dbChapters = db.chapterDao().getChapterList(novelId).sortedBy { it.chapterIndex }
         assertEquals(3, dbChapters.size)
 
         // Ensure new chapter is inserted in the middle with index 1

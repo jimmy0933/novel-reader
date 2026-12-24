@@ -17,7 +17,10 @@ import com.novelreader.app.data.local.ChapterEntity
 import com.novelreader.app.data.local.NovelEntity
 import com.novelreader.app.ui.*
 import com.novelreader.app.ui.theme.NovelReaderTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -112,21 +115,25 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(widgetRequest) {
-                    val (id, autoRead) = widgetRequest ?: return@LaunchedEffect
-                    widgetRequest = null
-                    // 書可能已被刪除
-                    if (repository.getNovelById(id) == null) {
-                        appPrefs.edit().remove(KEY_LAST_READER_NOVEL).apply()
-                        return@LaunchedEffect
-                    }
-                    val current = navController.currentBackStackEntry
-                    val sameReaderOpen = current?.destination?.route?.startsWith("reader/") == true &&
-                        current.arguments?.getString("novelId") == id
-                    // 已在同一本書的閱讀頁（可能正在朗讀）：只要回到前景即可，不重開
-                    if (!sameReaderOpen) {
-                        navController.navigate("reader/$id/-1?autoRead=$autoRead") {
-                            popUpTo("bookshelf")
+                // 用 snapshotFlow 而不是以 widgetRequest 當 key：清空 widgetRequest 時才不會取消進行中的跳轉
+                LaunchedEffect(Unit) {
+                    snapshotFlow { widgetRequest }.filterNotNull().collect { (id, autoRead) ->
+                        widgetRequest = null
+                        withContext(Dispatchers.Main) {
+                            // 書可能已被刪除
+                            if (repository.getNovelById(id) == null) {
+                                appPrefs.edit().remove(KEY_LAST_READER_NOVEL).apply()
+                                return@withContext
+                            }
+                            val current = navController.currentBackStackEntry
+                            val sameReaderOpen = current?.destination?.route?.startsWith("reader/") == true &&
+                                current.arguments?.getString("novelId") == id
+                            // 已在同一本書的閱讀頁（可能正在朗讀）：只要回到前景即可，不重開
+                            if (!sameReaderOpen) {
+                                navController.navigate("reader/$id/-1?autoRead=$autoRead") {
+                                    popUpTo("bookshelf")
+                                }
+                            }
                         }
                     }
                 }
@@ -161,7 +168,7 @@ class MainActivity : ComponentActivity() {
                     ) { backStackEntry ->
                         val novelId = backStackEntry.arguments?.getString("novelId") ?: return@composable
                         val novel by repository.getNovelFlow(novelId).collectAsState(initial = null)
-                        val chapters by repository.getChaptersFlow(novelId).collectAsState(initial = emptyList())
+                        val chapters by repository.getChapterListFlow(novelId).collectAsState(initial = emptyList())
 
                         NovelDetailScreen(
                             novel = novel,

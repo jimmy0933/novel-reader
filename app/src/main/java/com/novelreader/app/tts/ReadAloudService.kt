@@ -4,11 +4,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -39,6 +46,73 @@ class ReadAloudService : Service() {
     private lateinit var session: MediaSessionCompat
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private var hasAudioFocus = false
+    /** 因來電等短暫佔用而暫停，對方結束後要自動接著唸 */
+    private var resumeOnFocusGain = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                if (resumeOnFocusGain) dispatch(ACTION_PLAY)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
+                if (isPlaying) {
+                    resumeOnFocusGain = true
+                    dispatch(ACTION_PAUSE, byFocus = true)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                resumeOnFocusGain = false
+                if (isPlaying) dispatch(ACTION_PAUSE)
+            }
+            // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK（通知音等短音效）：繼續唸，避免每則通知都中斷重唸一段
+        }
+    }
+
+    private val focusRequest by lazy {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(focusListener, Handler(Looper.getMainLooper()))
+            .build()
+    }
+
+    /** 拔掉耳機或藍牙斷線：暫停，避免突然從喇叭播出 */
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            // 通話中拔耳機：通話結束後也不要自動從喇叭播出
+            resumeOnFocusGain = false
+            if (isPlaying) dispatch(ACTION_PAUSE)
+        }
+    }
+
+    private fun updateAudioFocus(playing: Boolean) {
+        if (playing) {
+            resumeOnFocusGain = false
+            if (hasAudioFocus) return
+            hasAudioFocus = audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            // 通話中等情況拿不到音訊：暫停
+            if (!hasAudioFocus) Handler(Looper.getMainLooper()).post { if (isPlaying) dispatch(ACTION_PAUSE) }
+        } else if (!resumeOnFocusGain) {
+            abandonAudioFocus()
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        resumeOnFocusGain = false
+        hasAudioFocus = false
+        audioManager.abandonAudioFocusRequest(focusRequest)
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
@@ -53,6 +127,10 @@ class ReadAloudService : Service() {
             launchPendingIntent()?.let { setSessionActivity(it) }
             isActive = true
         }
+        ContextCompat.registerReceiver(
+            this, noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         instance = this
     }
 
@@ -75,6 +153,8 @@ class ReadAloudService : Service() {
     override fun onDestroy() {
         if (instance === this) instance = null
         releaseWakeLock()
+        abandonAudioFocus()
+        unregisterReceiver(noisyReceiver)
         session.isActive = false
         session.release()
         super.onDestroy()
@@ -86,7 +166,9 @@ class ReadAloudService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun dispatch(action: String) {
+    private fun dispatch(action: String, byFocus: Boolean = false) {
+        // 使用者自己操作過，就不再因為通話結束而自動播放
+        if (!byFocus) resumeOnFocusGain = false
         val l = listener
         if (l == null) {
             // 閱讀頁已關閉，沒有可控制的朗讀，直接收起通知
@@ -101,6 +183,8 @@ class ReadAloudService : Service() {
             ACTION_PREV -> l.onPrevious()
             ACTION_CLOSE -> {
                 l.onClose()
+                isPlaying = false
+                com.novelreader.app.widget.NowPlayingWidget.setPlayback(this, null, false)
                 stopSelfAndNotification()
             }
         }
@@ -109,6 +193,7 @@ class ReadAloudService : Service() {
     private fun stopSelfAndNotification() {
         if (instance === this) instance = null
         releaseWakeLock()
+        abandonAudioFocus()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -178,6 +263,7 @@ class ReadAloudService : Service() {
         }
 
         if (playing) acquireWakeLock() else releaseWakeLock()
+        updateAudioFocus(playing)
     }
 
     private fun acquireWakeLock() {

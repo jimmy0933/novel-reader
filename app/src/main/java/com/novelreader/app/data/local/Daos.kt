@@ -41,8 +41,19 @@ interface NovelDao {
 
 @Dao
 interface ChapterDao {
-    @Query("SELECT * FROM chapters WHERE novelId = :novelId ORDER BY chapterIndex ASC")
-    fun getChaptersFlow(novelId: String): Flow<List<ChapterEntity>>
+    /** 章節目錄。不讀內文（content 一律為 null），避免整本書載入記憶體；內文請用 [getChapterFlow] 或 [getChapterByIndex] */
+    @Query("SELECT novelId, chapterIndex, chapterId, title, url, NULL AS content, isDownloaded FROM chapters WHERE novelId = :novelId ORDER BY chapterIndex ASC")
+    fun getChapterListFlow(novelId: String): Flow<List<ChapterEntity>>
+
+    /** 同 [getChapterListFlow]，content 一律為 null，不可拿來整筆寫回資料庫 */
+    @Query("SELECT novelId, chapterIndex, chapterId, title, url, NULL AS content, isDownloaded FROM chapters WHERE novelId = :novelId ORDER BY chapterIndex ASC")
+    suspend fun getChapterList(novelId: String): List<ChapterEntity>
+
+    @Query("SELECT COUNT(*) FROM chapters WHERE novelId = :novelId")
+    suspend fun getChapterCount(novelId: String): Int
+
+    @Query("SELECT * FROM chapters WHERE novelId = :novelId AND chapterIndex = :index LIMIT 1")
+    fun getChapterFlow(novelId: String, index: Int): Flow<ChapterEntity?>
 
     @Query("SELECT * FROM chapters WHERE novelId = :novelId ORDER BY chapterIndex ASC")
     suspend fun getChapters(novelId: String): List<ChapterEntity>
@@ -53,8 +64,14 @@ interface ChapterDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertChapters(chapters: List<ChapterEntity>)
 
-    @Update
-    suspend fun updateChapters(chapters: List<ChapterEntity>)
+    @Query("UPDATE chapters SET chapterIndex = :index, title = :title WHERE novelId = :novelId AND chapterId = :chapterId")
+    suspend fun updateChapterMeta(novelId: String, chapterId: String, index: Int, title: String)
+
+    /** 只更新順序與標題，不碰內文與下載狀態（同步期間可能剛好有章節下載完成） */
+    @Transaction
+    suspend fun updateChapterMetas(chapters: List<ChapterEntity>) {
+        for (c in chapters) updateChapterMeta(c.novelId, c.chapterId, c.chapterIndex, c.title)
+    }
 
     @Query("UPDATE chapters SET content = :content, isDownloaded = 1 WHERE novelId = :novelId AND chapterIndex = :index")
     suspend fun saveChapterContent(novelId: String, index: Int, content: String)

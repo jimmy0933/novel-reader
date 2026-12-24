@@ -151,7 +151,7 @@ class NovelDownloadWorker(
                 }
 
                 val pendingChapters = db.chapterDao().getPendingDownloadChapters(novelId)
-                val total = db.chapterDao().getChapters(novelId).size
+                val total = db.chapterDao().getChapterCount(novelId)
                 val pendingCount = pendingChapters.size
 
                 if (pendingCount == 0) {

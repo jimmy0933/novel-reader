@@ -33,7 +33,11 @@ class NovelRepository(private val context: Context) {
 
     fun getNovelFlow(novelId: String): Flow<NovelEntity?> = novelDao.getNovelFlow(novelId)
 
-    fun getChaptersFlow(novelId: String): Flow<List<ChapterEntity>> = chapterDao.getChaptersFlow(novelId)
+    /** 章節目錄（不含內文，content 一律為 null） */
+    fun getChapterListFlow(novelId: String): Flow<List<ChapterEntity>> = chapterDao.getChapterListFlow(novelId)
+
+    /** 單一章節（含內文） */
+    fun getChapterFlow(novelId: String, index: Int): Flow<ChapterEntity?> = chapterDao.getChapterFlow(novelId, index)
 
     suspend fun getNovelById(novelId: String): NovelEntity? = novelDao.getNovelById(novelId)
 
@@ -225,7 +229,7 @@ class NovelRepository(private val context: Context) {
             }
             detail.isFinished?.let { setFinished(novelId, it) }
 
-            val existingChapters = chapterDao.getChapters(novelId)
+            val existingChapters = chapterDao.getChapterList(novelId)
             val existingChapterMap = existingChapters.associateBy { it.url }
 
             val newChapters = detail.chapters.filter { it.url !in existingChapterMap }
@@ -258,18 +262,21 @@ class NovelRepository(private val context: Context) {
             // We can just use the provided update and insert methods
 
             val toInsert = updatedEntities.filter { it.url !in existingChapterMap }
-            val toUpdate = updatedEntities.filter { it.url in existingChapterMap }
+            val toUpdate = updatedEntities.filter {
+                val old = existingChapterMap[it.url]
+                old != null && (old.chapterIndex != it.chapterIndex || old.title != it.title)
+            }
 
             // Apply DB changes
             if (toInsert.isNotEmpty()) {
                 chapterDao.insertChapters(toInsert)
             }
             if (toUpdate.isNotEmpty()) {
-                chapterDao.updateChapters(toUpdate)
+                chapterDao.updateChapterMetas(toUpdate)
             }
 
             // Make sure total chapters matches exactly what we have in DB
-            val actualTotal = chapterDao.getChapters(novelId).size
+            val actualTotal = chapterDao.getChapterCount(novelId)
             novelDao.updateTotalChapters(novelId, actualTotal)
 
             // Update reading progress index if the current chapter moved
@@ -558,7 +565,7 @@ class NovelRepository(private val context: Context) {
                 novelDao.updateNovel(finalNovel)
 
                 // 共用 sync 的章節更新邏輯（不需要發送網路請求）
-                val existingChapters = chapterDao.getChapters(novelId)
+                val existingChapters = chapterDao.getChapterList(novelId)
                 val existingChapterMap = existingChapters.associateBy { it.url }
                 val updatedEntities = detail.chapters.map { parsedChapter ->
                     val existing = existingChapterMap[parsedChapter.url]
@@ -577,16 +584,19 @@ class NovelRepository(private val context: Context) {
                 }
 
                 val toInsert = updatedEntities.filter { it.url !in existingChapterMap }
-                val toUpdate = updatedEntities.filter { it.url in existingChapterMap }
+                val toUpdate = updatedEntities.filter {
+                val old = existingChapterMap[it.url]
+                old != null && (old.chapterIndex != it.chapterIndex || old.title != it.title)
+            }
 
                 if (toInsert.isNotEmpty()) {
                     chapterDao.insertChapters(toInsert)
                 }
                 if (toUpdate.isNotEmpty()) {
-                    chapterDao.updateChapters(toUpdate)
+                    chapterDao.updateChapterMetas(toUpdate)
                 }
 
-                val actualTotal = chapterDao.getChapters(novelId).size
+                val actualTotal = chapterDao.getChapterCount(novelId)
                 novelDao.updateTotalChapters(novelId, actualTotal)
 
                 // 同步閱讀進度

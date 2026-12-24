@@ -47,15 +47,26 @@ fun ReaderScreen(
     var chapterIndex by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(initialChapterIndex) }
     // 頁面被系統回收後重建時為 true。此時存下的章節可能比較舊（鎖屏朗讀期間自動換過章），改用資料庫裡的閱讀進度
     var wasRestored by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    // 還原完成前不載入章節，避免用舊章節覆蓋資料庫裡的閱讀進度
+    var isRestoring by remember { mutableStateOf(wasRestored) }
     LaunchedEffect(Unit) {
-        if (wasRestored) {
+        if (isRestoring) {
             val last = repository.getNovelById(novelId)?.lastReadChapterIndex ?: -1
             if (last >= 0 && last != chapterIndex) chapterIndex = last
+            isRestoring = false
         }
         wasRestored = true
     }
-    val chapters by repository.getChaptersFlow(novelId).collectAsState(initial = emptyList())
-    val chapter = chapters.find { it.chapterIndex == chapterIndex }
+    // 從小工具進來要自動朗讀：只觸發一次，頁面被系統回收後還原時不再自動開始
+    var autoReadPending by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(autoReadAloud) }
+
+    // 目錄不含內文；內文只讀目前這一章，避免整本書載入記憶體
+    val chapters by remember(novelId) { repository.getChapterListFlow(novelId) }.collectAsState(initial = emptyList())
+    val loadedChapter by remember(novelId, chapterIndex) { repository.getChapterFlow(novelId, chapterIndex) }
+        .collectAsState(initial = null)
+    // 剛換章時 loadedChapter 可能還是上一章，等新的讀進來再顯示
+    val chapter = loadedChapter?.takeIf { it.chapterIndex == chapterIndex }
+    val chapterTitle = chapter?.title ?: chapters.find { it.chapterIndex == chapterIndex }?.title
 
     val hasPrevious = chapterIndex > 0
     val hasNext = chapters.isNotEmpty() && chapterIndex < chapters.size - 1
@@ -72,8 +83,17 @@ fun ReaderScreen(
     var showBars by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
 
+    val ttsManagerRef = remember { arrayOfNulls<com.novelreader.app.tts.TtsManager>(1) }
+    // 朗讀中的章節（用來記錄朗讀進度）
+    val ttsChapterRef = remember { intArrayOf(-1) }
+    // 畫面已經捲到的朗讀段落；鎖屏時畫面不動，會落後於實際朗讀的段落
+    val shownTtsIdxRef = remember { intArrayOf(-1) }
+
     val saveCurrentPosition = { targetChapterIndex: Int ->
-        if (isReadyToRecord) {
+        // 畫面還沒跟上朗讀時，捲動位置是舊的，不可蓋掉朗讀已記下的位置
+        val ttsIdx = ttsManagerRef[0]?.currentParagraphIndex ?: -1
+        val behindTts = ttsChapterRef[0] == targetChapterIndex && ttsIdx >= 0 && shownTtsIdxRef[0] != ttsIdx
+        if (isReadyToRecord && !behindTts) {
             val idx = lazyListState.firstVisibleItemIndex
             val offset = lazyListState.firstVisibleItemScrollOffset
             prefs.edit()
@@ -96,8 +116,6 @@ fun ReaderScreen(
     // TTS 讀完本章時呼叫（實際內容在下方 ttsManager 建立後設定，避免互相參照）
     val autoNextRef = remember { arrayOf<() -> Unit>({}) }
     val ttsJobRef = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
-    // 朗讀中的章節（用來記錄朗讀進度）
-    val ttsChapterRef = remember { intArrayOf(-1) }
     // 通知列朗讀控制：書名與目前朗讀的章節名稱
     val novelTitleRef = remember { arrayOf("") }
     val readAloudChapterTitleRef = remember { arrayOf("") }
@@ -118,7 +136,8 @@ fun ReaderScreen(
     }
 
     // 處理當前章節載入、即時下載、閱讀進度更新與背景預載後續 2 章
-    LaunchedEffect(novelId, chapterIndex, retryTrigger) {
+    LaunchedEffect(novelId, chapterIndex, retryTrigger, isRestoring) {
+        if (isRestoring) return@LaunchedEffect
         val targetIndex = chapterIndex
         val currentChapter = repository.getChapter(novelId, targetIndex)
         if (currentChapter != null) {
@@ -205,11 +224,12 @@ fun ReaderScreen(
                 }
             },
             onError = { errMsg ->
-                android.os.Handler(android.os.Looper.getMainLooper()).post { notifyReadAloud(false) }
+                notifyReadAloud(false)
                 android.widget.Toast.makeText(context, errMsg, android.widget.Toast.LENGTH_LONG).show()
             }
         ).apply {
             updateSpeechRate(speechRate)
+            ttsManagerRef[0] = this
         }
     }
 
@@ -288,8 +308,9 @@ fun ReaderScreen(
         } else if (chapter != null && chapter.isDownloaded && !chapter.content.isNullOrBlank()) {
             val currentVisibleIdx = lazyListState.firstVisibleItemIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
             ttsChapterRef[0] = chapterIndex
-            ttsManager.speakParagraphs(paragraphs, currentVisibleIdx)
+            // 先更新通知再開始唸：若語音引擎立刻回報錯誤，通知才會停在「已暫停」
             notifyReadAloud(true, chapter.title)
+            ttsManager.speakParagraphs(paragraphs, currentVisibleIdx)
         } else {
             readChapterAloud(chapterIndex)
         }
@@ -300,7 +321,8 @@ fun ReaderScreen(
         object : com.novelreader.app.tts.ReadAloudService.Listener {
             override fun onPlay() {
                 if (ttsManager.isSpeaking || ttsJobRef[0]?.isActive == true) return
-                if (ttsManager.resume()) notifyReadAloud(true) else readChapterAloud(chapterIndex)
+                // 暫停期間換過章節就改唸目前這一章，不接續舊章節
+                if (ttsChapterRef[0] == chapterIndex && ttsManager.resume()) notifyReadAloud(ttsManager.isSpeaking) else readChapterAloud(chapterIndex)
             }
             override fun onPause() = pauseReadAloud()
             override fun onNext() {
@@ -320,7 +342,8 @@ fun ReaderScreen(
         // 閱讀頁開著時，桌面小工具的按鈕改為直接控制朗讀
         com.novelreader.app.widget.NowPlayingWidget.refresh(context)
         // 從桌面小工具按播放進來：從上次閱讀的位置開始朗讀
-        if (autoReadAloud) {
+        if (autoReadPending) {
+            autoReadPending = false
             readChapterAloud(chapterIndex, prefs.getInt("pos_${novelId}_${chapterIndex}", 0))
         }
     }
@@ -328,8 +351,12 @@ fun ReaderScreen(
     // 當 TTS 唸到某一行時，自動滾動到該行
     LaunchedEffect(ttsManager.currentParagraphIndex) {
         val curIdx = ttsManager.currentParagraphIndex
-        if (curIdx >= 0 && curIdx < paragraphs.size) {
-            lazyListState.animateScrollToItem(curIdx)
+        try {
+            if (curIdx >= 0 && curIdx < paragraphs.size) {
+                lazyListState.animateScrollToItem(curIdx)
+            }
+        } finally {
+            shownTtsIdxRef[0] = curIdx
         }
     }
 
@@ -353,7 +380,7 @@ fun ReaderScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = chapter?.title?.let { if (useTraditional) com.novelreader.app.utils.ChineseConverter.toTraditional(it) else it } ?: "閱讀器",
+                        text = chapterTitle?.let { if (useTraditional) com.novelreader.app.utils.ChineseConverter.toTraditional(it) else it } ?: "閱讀器",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = contentColor,
@@ -474,7 +501,7 @@ fun ReaderScreen(
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "正在即時下載「${chapter?.title ?: "目前章節"}」...",
+                        text = "正在即時下載「${chapterTitle ?: "目前章節"}」...",
                         style = MaterialTheme.typography.bodyLarge,
                         color = contentColor
                     )
@@ -534,6 +561,8 @@ fun ReaderScreen(
                             lazyListState.scrollToItem(0, 0)
                         }
                         isFirstLaunch = false
+                        // 朗讀位置就是剛還原的位置，畫面已經跟上
+                        if (ttsChapterRef[0] == chapterIndex) shownTtsIdxRef[0] = ttsManager.currentParagraphIndex
                         delay(50)
                         isReadyToRecord = true
                     }
@@ -604,7 +633,7 @@ fun ReaderScreen(
                     }
 
                     // 底部章節結束提示與下一章按鈕
-                    item(key = "chapter_footer") {
+                    if (paragraphs.isNotEmpty()) item(key = "chapter_footer") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
