@@ -126,4 +126,22 @@ class RepositoryIntegrationTest3 {
         assertNotNull(chapter2)
         assertEquals(2, chapter2?.chapterIndex)
     }
+
+    @Test
+    fun partialToc_keepsExistingChapters() = runBlocking {
+        val db = AppDatabase.getDatabase(context)
+        val existing = (0..5).map { ChapterEntity("p", it, "http://test/$it", "第${it + 1}章", "http://test/$it") }
+        withContext(Dispatchers.IO) {
+            db.novelDao().insertNovel(
+                NovelEntity("p", "T", "", "", "", mockWebServer.url("/novel").toString(), totalChapters = 6)
+            )
+            db.chapterDao().insertChapters(existing)
+        }
+        mockWebServer.enqueue(MockResponse().setBody(
+            "<ul id='chapter-list'><li><a href='http://test/4'>第5章</a></li><li><a href='http://test/5'>第6章</a></li></ul>"
+        ))
+
+        assertTrue(repository.syncLatestChapters("p").isFailure)
+        assertEquals(existing, db.chapterDao().getChapterList("p"))
+    }
 }

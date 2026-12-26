@@ -34,11 +34,11 @@ class ChapterListTest {
         val listed = dao.getChapterList("n").single()
 
         // 同步讀出目錄之後、寫回之前，章節剛好下載完成
-        dao.saveChapterContent("n", 0, "text")
+        dao.saveChapterContent("n", "c0", "text")
         assertNull(dao.getChapterList("n").single().content)
         assertTrue(dao.getChapterList("n").single().isDownloaded)
 
-        dao.updateChapterMetas(listOf(listed.copy(chapterIndex = 3, title = "New")))
+        dao.applySync("n", emptyMap(), listOf(listed), emptyList(), listOf(listed.copy(chapterIndex = 3, title = "New")))
         val saved = dao.getChapterByIndex("n", 3)!!
         assertEquals("New", saved.title)
         assertEquals("text", saved.content)

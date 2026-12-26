@@ -20,8 +20,8 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "novel_reader.db"
+                // 刻意不使用 fallbackToDestructiveMigration：漏寫升級步驟時寧可報錯，也不能清空書架
                 ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-                 .fallbackToDestructiveMigration()
                  .build()
                 INSTANCE = instance
                 instance

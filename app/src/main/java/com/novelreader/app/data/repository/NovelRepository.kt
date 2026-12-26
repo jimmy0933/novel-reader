@@ -195,7 +195,7 @@ class NovelRepository(private val context: Context) {
                     }
 
                     // 驗證成功，存入資料庫
-                    chapterDao.saveChapterContent(novelId, chapter.chapterIndex, content)
+                    chapterDao.saveChapterContent(novelId, chapter.chapterId, content)
                     novelDao.refreshDownloadedCount(novelId)
                     return Result.success(Unit)
                 }
@@ -229,65 +229,8 @@ class NovelRepository(private val context: Context) {
             }
             detail.isFinished?.let { setFinished(novelId, it) }
 
-            val existingChapters = chapterDao.getChapterList(novelId)
-            val existingChapterMap = existingChapters.associateBy { it.url }
-
-            val newChapters = detail.chapters.filter { it.url !in existingChapterMap }
-            val totalNew = newChapters.size
-
-            // Rewrite all chapters to match the website's correct order (detail.chapters)
-            // Existing chapters will keep their downloaded status and content
-            // We use Room's withTransaction (or similar) through DB if we want, or just a simple replace here
-            // Because the primary key is now (novelId, chapterId), we can update or insert safely without collision on index
-
-            val updatedEntities = detail.chapters.map { parsedChapter ->
-                val existing = existingChapterMap[parsedChapter.url]
-                if (existing != null) {
-                    // Update index if it changed
-                    existing.copy(chapterIndex = parsedChapter.index, title = parsedChapter.title)
-                } else {
-                    ChapterEntity(
-                        novelId = novelId,
-                        chapterIndex = parsedChapter.index,
-                        chapterId = parsedChapter.url,
-                        title = parsedChapter.title,
-                        url = parsedChapter.url,
-                        isDownloaded = false
-                    )
-                }
-            }
-
-            // Doing an upsert for all entities. Because PK is (novelId, chapterId), insert on conflict replace or update works.
-            // However, Room Dao does not have an upsert out of the box unless we do insert OR IGNORE then UPDATE.
-            // We can just use the provided update and insert methods
-
-            val toInsert = updatedEntities.filter { it.url !in existingChapterMap }
-            val toUpdate = updatedEntities.filter {
-                val old = existingChapterMap[it.url]
-                old != null && (old.chapterIndex != it.chapterIndex || old.title != it.title)
-            }
-
-            // Apply DB changes
-            if (toInsert.isNotEmpty()) {
-                chapterDao.insertChapters(toInsert)
-            }
-            if (toUpdate.isNotEmpty()) {
-                chapterDao.updateChapterMetas(toUpdate)
-            }
-
-            // Make sure total chapters matches exactly what we have in DB
-            val actualTotal = chapterDao.getChapterCount(novelId)
-            novelDao.updateTotalChapters(novelId, actualTotal)
-
-            // Update reading progress index if the current chapter moved
-            // (The novel's lastReadChapterIndex should be synced if lastReadChapterId exists)
-            val currentNovel = novelDao.getNovelById(novelId)
-            if (currentNovel != null && currentNovel.lastReadChapterId != null) {
-                val matchingChap = updatedEntities.find { it.chapterId == currentNovel.lastReadChapterId }
-                if (matchingChap != null && matchingChap.chapterIndex != currentNovel.lastReadChapterIndex) {
-                    novelDao.updateReadingProgress(novelId, currentNovel.lastReadChapterId, matchingChap.title, matchingChap.chapterIndex, currentNovel.lastReadTime)
-                }
-            }
+            val totalNew = mergeChapters(novelId, detail)
+                ?: return@withContext incompleteToc(novel.title, detail.chapters.size)
 
             AppLog.log(context, "同步完成", "${novel.title}, 新增=$totalNew")
             Result.success(totalNew)
@@ -295,6 +238,45 @@ class NovelRepository(private val context: Context) {
             AppLog.log(context, "同步失敗", "novel=$novelId, ${e::class.java.simpleName}: ${e.message}")
             Result.failure(e)
         }
+    }
+
+    /** 把網站目錄併入既有的書並同步閱讀進度，回傳新增章節數；目錄不完整時不更動任何資料並回傳 null */
+    private suspend fun mergeChapters(novelId: String, detail: com.novelreader.app.data.parser.ParsedNovelDetail): Int? {
+        if (detail.isPartial) return null
+        val novel = novelDao.getNovelById(novelId) ?: return null
+        val plan = ChapterMerger.merge(novelId, chapterDao.getChapterList(novelId), detail.chapters, novel.lastReadChapterId)
+            ?: return null
+        val oldIndex = novel.lastReadChapterIndex
+        val newIndex = plan.chapters.find { c ->
+            c.chapterId == novel.lastReadChapterId?.let { plan.renamed[it] ?: it }
+        }?.chapterIndex
+        if (newIndex != null && newIndex != oldIndex) {
+            // 段落位置以章節編號記錄，要在重新編號之前先搬好，閱讀頁才會停在同一段
+            val reader = context.getSharedPreferences("reader_prefs", Context.MODE_PRIVATE)
+            reader.edit()
+                .putInt("pos_${novelId}_$newIndex", reader.getInt("pos_${novelId}_$oldIndex", 0))
+                .putInt("offset_${novelId}_$newIndex", reader.getInt("offset_${novelId}_$oldIndex", 0))
+                .apply()
+        }
+        chapterDao.applySync(novelId, plan.renamed, plan.toDelete, plan.toInsert, plan.toUpdate)
+        novelDao.updateTotalChapters(novelId, chapterDao.getChapterCount(novelId))
+        novelDao.refreshDownloadedCount(novelId)
+
+        // 章節編號可能改變，依 chapterId 找回目前讀到的章節（重新讀取，同步期間使用者可能換過章）
+        val current = novelDao.getNovelById(novelId)
+        val lastReadId = current?.lastReadChapterId?.let { plan.renamed[it] ?: it }
+        val lastRead = plan.chapters.find { it.chapterId == lastReadId }
+        if (current != null && lastRead != null &&
+            (lastRead.chapterIndex != current.lastReadChapterIndex || lastRead.chapterId != current.lastReadChapterId)
+        ) {
+            novelDao.updateReadingProgress(novelId, lastRead.chapterId, lastRead.title, lastRead.chapterIndex, current.lastReadTime)
+        }
+        return plan.toInsert.size
+    }
+
+    private fun <T> incompleteToc(title: String, count: Int): Result<T> {
+        AppLog.log(context, "同步略過", "$title, 目錄不完整（只抓到 $count 章），保留原有章節")
+        return Result.failure(IllegalStateException("網站目錄沒有抓取完整，已保留原有章節，請稍後再試"))
     }
 
     suspend fun deleteNovel(novel: NovelEntity) {
@@ -428,6 +410,8 @@ class NovelRepository(private val context: Context) {
      */
     private fun loadFullDetail(html: String, url: String): com.novelreader.app.data.parser.ParsedNovelDetail {
         val detail = parser.parseNovelDetail(html, url)
+        // 這些網站的書頁只列部分章節：完整目錄抓不到時標記為不完整
+        val partial = detail.copy(isPartial = true)
         parser.ixdzsBookUrl(url)?.let { ixBookUrl -> return loadIxdzsToc(detail, ixBookUrl) }
         parser.novel543BookUrl(url)?.let { bookUrl543 ->
             val tocUrl = parser.novel543TocUrl(bookUrl543)
@@ -435,11 +419,11 @@ class NovelRepository(private val context: Context) {
                 val toc = parser.parseNovel543Toc(fetchHtml(tocUrl), tocUrl)
                 if (toc.isEmpty()) {
                     AppLog.log(context, "novel543 目錄解析失敗", "url=$tocUrl")
-                    detail
+                    partial
                 } else detail.copy(chapters = toc)
             } catch (e: Exception) {
                 AppLog.log(context, "novel543 目錄讀取失敗", "url=$tocUrl, ${e::class.java.simpleName}: ${e.message}")
-                detail
+                partial
             }
         }
         val bookUrl = parser.xszjBookUrl(url) ?: return detail
@@ -457,7 +441,7 @@ class NovelRepository(private val context: Context) {
                 all = collectXszjToc(firstUrl, firstHtml)
             }
         }
-        if (all.isEmpty()) return detail
+        if (all.isEmpty()) return partial
         return detail.copy(chapters = all.mapIndexed { i, c -> c.copy(index = i) })
     }
 
@@ -466,7 +450,8 @@ class NovelRepository(private val context: Context) {
         detail: com.novelreader.app.data.parser.ParsedNovelDetail,
         bookUrl: String
     ): com.novelreader.app.data.parser.ParsedNovelDetail {
-        val bid = parser.ixdzsBookId(bookUrl) ?: return detail
+        val partial = detail.copy(isPartial = true)
+        val bid = parser.ixdzsBookId(bookUrl) ?: return partial
         val apiUrl = parser.ixdzsTocApiUrl(bookUrl)
         return try {
             val builder = Request.Builder()
@@ -484,13 +469,13 @@ class NovelRepository(private val context: Context) {
             val chapters = parser.parseIxdzsToc(body, bookUrl)
             if (chapters.isEmpty()) {
                 AppLog.log(context, "ixdzs 目錄解析失敗", "url=$apiUrl, 回應前 300 字=${body.take(300)}")
-                detail
+                partial
             } else {
                 detail.copy(chapters = chapters)
             }
         } catch (e: Exception) {
             AppLog.log(context, "ixdzs 目錄讀取失敗", "url=$apiUrl, ${e::class.java.simpleName}: ${e.message}")
-            detail
+            partial
         }
     }
 
@@ -537,7 +522,10 @@ class NovelRepository(private val context: Context) {
             if ((detailOrNull == null || detailOrNull.chapters.isEmpty()) && !htmlContent.isNullOrBlank()) {
                 try {
                     val fallback = parser.parseNovelDetail(htmlContent, rawUrl)
-                    if (fallback.chapters.isNotEmpty()) detailOrNull = fallback
+                    if (fallback.chapters.isNotEmpty()) {
+                        val hasSeparateToc = parser.isXszj(rawUrl) || parser.isIxdzs(rawUrl) || parser.isNovel543(rawUrl)
+                        detailOrNull = fallback.copy(isPartial = hasSeparateToc)
+                    }
                 } catch (e: Exception) {
                     if (failure == null) failure = e
                 }
@@ -564,50 +552,8 @@ class NovelRepository(private val context: Context) {
                 )
                 novelDao.updateNovel(finalNovel)
 
-                // 共用 sync 的章節更新邏輯（不需要發送網路請求）
-                val existingChapters = chapterDao.getChapterList(novelId)
-                val existingChapterMap = existingChapters.associateBy { it.url }
-                val updatedEntities = detail.chapters.map { parsedChapter ->
-                    val existing = existingChapterMap[parsedChapter.url]
-                    if (existing != null) {
-                        existing.copy(chapterIndex = parsedChapter.index, title = parsedChapter.title)
-                    } else {
-                        ChapterEntity(
-                            novelId = novelId,
-                            chapterIndex = parsedChapter.index,
-                            chapterId = parsedChapter.url,
-                            title = parsedChapter.title,
-                            url = parsedChapter.url,
-                            isDownloaded = false
-                        )
-                    }
-                }
-
-                val toInsert = updatedEntities.filter { it.url !in existingChapterMap }
-                val toUpdate = updatedEntities.filter {
-                val old = existingChapterMap[it.url]
-                old != null && (old.chapterIndex != it.chapterIndex || old.title != it.title)
-            }
-
-                if (toInsert.isNotEmpty()) {
-                    chapterDao.insertChapters(toInsert)
-                }
-                if (toUpdate.isNotEmpty()) {
-                    chapterDao.updateChapterMetas(toUpdate)
-                }
-
-                val actualTotal = chapterDao.getChapterCount(novelId)
-                novelDao.updateTotalChapters(novelId, actualTotal)
-
-                // 同步閱讀進度
-                if (finalNovel.lastReadChapterId != null) {
-                    val matchingChap = updatedEntities.find { it.chapterId == finalNovel.lastReadChapterId }
-                    if (matchingChap != null && matchingChap.chapterIndex != finalNovel.lastReadChapterIndex) {
-                        novelDao.updateReadingProgress(novelId, finalNovel.lastReadChapterId, matchingChap.title, matchingChap.chapterIndex, finalNovel.lastReadTime)
-                    }
-                }
-                novelDao.refreshDownloadedCount(novelId)
-
+                mergeChapters(novelId, detail)
+                    ?: return@withContext incompleteToc(finalNovel.title, detail.chapters.size)
             } else {
                 // 完全新加入
                 finalNovel = NovelEntity(

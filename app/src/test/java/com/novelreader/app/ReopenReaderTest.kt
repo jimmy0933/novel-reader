@@ -67,6 +67,23 @@ class ReopenReaderTest {
             compose.waitUntil(20_000) {
                 compose.onAllNodesWithText("Body of chapter 1").fetchSemanticsNodes().isNotEmpty()
             }
+
+            // 閱讀中同步把兩章對調編號：畫面要留在原本那一章
+            runBlocking {
+                val list = db.chapterDao().getChapterList(novelId)
+                db.chapterDao().applySync(
+                    novelId, emptyMap(), emptyList(), emptyList(), list.map { it.copy(chapterIndex = 1 - it.chapterIndex) }
+                )
+            }
+            repeat(20) {
+                Thread.sleep(50)
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+            }
+            compose.waitUntil(20_000) {
+                compose.onAllNodesWithText("Body of chapter 1").fetchSemanticsNodes().isNotEmpty() &&
+                    compose.onAllNodesWithText("Body of chapter 0").fetchSemanticsNodes().isEmpty()
+            }
         }
     }
 }

@@ -135,6 +135,19 @@ fun ReaderScreen(
         )
     }
 
+    // 閱讀中同步目錄可能重新編號：記住這一頁是哪一章，編號變了就跟過去，不要突然顯示成別章
+    val shownChapterIdRef = remember(novelId, chapterIndex) { arrayOfNulls<String>(1) }
+    if (shownChapterIdRef[0] == null) shownChapterIdRef[0] = chapter?.chapterId
+    LaunchedEffect(chapters) {
+        val id = shownChapterIdRef[0] ?: return@LaunchedEffect
+        val newIndex = chapters.find { it.chapterId == id }?.chapterIndex ?: return@LaunchedEffect
+        if (newIndex != chapterIndex) {
+            if (ttsChapterRef[0] == chapterIndex) ttsChapterRef[0] = newIndex
+            isReadyToRecord = false
+            chapterIndex = newIndex
+        }
+    }
+
     // 處理當前章節載入、即時下載、閱讀進度更新與背景預載後續 2 章
     LaunchedEffect(novelId, chapterIndex, retryTrigger, isRestoring) {
         if (isRestoring) return@LaunchedEffect
@@ -246,13 +259,21 @@ fun ReaderScreen(
      * 朗讀指定章節（從頭）：未下載的章節先下載完成再唸，避免唸到「尚未下載」提示就跳過。
      * 不依賴畫面重組，鎖屏時也能接續下一章。
      */
-    fun readChapterAloud(index: Int, startParagraph: Int = 0) {
+    fun readChapterAloud(index: Int, startParagraph: Int = 0, keepRetrying: Boolean = false) {
         ttsJobRef[0]?.cancel()
         ttsJobRef[0] = coroutineScope.launch {
             var ch = repository.getChapter(novelId, index) ?: return@launch
             notifyReadAloud(true, ch.title)
             if (!ch.isDownloaded || ch.content.isNullOrBlank()) {
-                val result = repository.downloadSingleChapter(novelId, index)
+                var result = repository.downloadSingleChapter(novelId, index)
+                if (keepRetrying) {
+                    // 自動接下一章時多半鎖著螢幕：短暫斷網就等一下再試，不要直接停止
+                    for (waitSeconds in listOf(5, 10, 20, 30, 60)) {
+                        if (!isTemporaryDownloadError(result.exceptionOrNull())) break
+                        delay(waitSeconds * 1000L)
+                        result = repository.downloadSingleChapter(novelId, index)
+                    }
+                }
                 if (result.isFailure) {
                     notifyReadAloud(false)
                     android.widget.Toast.makeText(context, "第 ${index + 1} 章下載失敗，已停止朗讀", android.widget.Toast.LENGTH_LONG).show()
@@ -261,11 +282,16 @@ fun ReaderScreen(
                 ch = repository.getChapter(novelId, index) ?: return@launch
             }
             if (chapterIndex != index) return@launch
+            // 重試成功後，畫面不要停在「章節下載失敗」
+            chapterError = null
             ttsChapterRef[0] = index
             // 鎖屏時載入章節的流程不會跑，這裡直接記錄閱讀進度
             repository.updateReadingProgress(novelId, ch.chapterId, ch.title, index)
             val list = buildReaderParagraphs(ch, useTraditional)
             ttsManager.speakParagraphs(list, startParagraph.coerceIn(0, (list.size - 1).coerceAtLeast(0)))
+            // 鎖屏時畫面的預先下載不會執行，這裡先抓後兩章，換章才不用等。
+            // 另開工作：暫停或換章不必中斷下載，也不會讓「朗讀準備中」的判斷一直成立
+            coroutineScope.launch { prefetchNextChapters(repository, novelId, index) }
         }
     }
 
@@ -274,7 +300,7 @@ fun ReaderScreen(
         val next = chapterIndex + 1
         if (chapters.isNotEmpty() && next < chapters.size) {
             switchChapter(next)
-            readChapterAloud(next)
+            readChapterAloud(next, keepRetrying = true)
         } else {
             notifyReadAloud(false)
             android.widget.Toast.makeText(context, "已讀完最後一章", android.widget.Toast.LENGTH_SHORT).show()
@@ -808,6 +834,13 @@ fun ReaderScreen(
             }
         }
     }
+}
+
+/** 斷網、逾時或網站限流這類過一會可能恢復的錯誤 */
+internal fun isTemporaryDownloadError(error: Throwable?): Boolean {
+    if (error is java.io.IOException) return true
+    val message = error?.message ?: return false
+    return listOf("HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504").any { message.startsWith(it) }
 }
 
 private suspend fun prefetchNextChapters(

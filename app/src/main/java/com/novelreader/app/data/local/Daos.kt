@@ -67,14 +67,34 @@ interface ChapterDao {
     @Query("UPDATE chapters SET chapterIndex = :index, title = :title WHERE novelId = :novelId AND chapterId = :chapterId")
     suspend fun updateChapterMeta(novelId: String, chapterId: String, index: Int, title: String)
 
-    /** 只更新順序與標題，不碰內文與下載狀態（同步期間可能剛好有章節下載完成） */
+    @Query("UPDATE chapters SET chapterId = :newId, url = :newId WHERE novelId = :novelId AND chapterId = :oldId")
+    suspend fun renameChapter(novelId: String, oldId: String, newId: String)
+
+    /** 只刪除未下載的章節 */
+    @Query("DELETE FROM chapters WHERE novelId = :novelId AND chapterId = :chapterId AND isDownloaded = 0")
+    suspend fun deleteUndownloadedChapter(novelId: String, chapterId: String)
+
+    /**
+     * 一次套用同步結果，中途失敗則全部不變。
+     * 既有章節只更新順序、標題與網址，不碰內文與下載狀態（同步期間可能剛好有章節下載完成）。
+     */
     @Transaction
-    suspend fun updateChapterMetas(chapters: List<ChapterEntity>) {
-        for (c in chapters) updateChapterMeta(c.novelId, c.chapterId, c.chapterIndex, c.title)
+    suspend fun applySync(
+        novelId: String,
+        renamed: Map<String, String>,
+        toDelete: List<ChapterEntity>,
+        toInsert: List<ChapterEntity>,
+        toUpdate: List<ChapterEntity>
+    ) {
+        for (c in toDelete) deleteUndownloadedChapter(novelId, c.chapterId)
+        for ((oldId, newId) in renamed) renameChapter(novelId, oldId, newId)
+        insertChapters(toInsert)
+        for (c in toUpdate) updateChapterMeta(novelId, c.chapterId, c.chapterIndex, c.title)
     }
 
-    @Query("UPDATE chapters SET content = :content, isDownloaded = 1 WHERE novelId = :novelId AND chapterIndex = :index")
-    suspend fun saveChapterContent(novelId: String, index: Int, content: String)
+    /** 以 chapterId 而非章節編號存檔：下載期間目錄可能重新編號 */
+    @Query("UPDATE chapters SET content = :content, isDownloaded = 1 WHERE novelId = :novelId AND chapterId = :chapterId")
+    suspend fun saveChapterContent(novelId: String, chapterId: String, content: String)
 
     @Query("SELECT COUNT(*) FROM chapters WHERE novelId = :novelId AND isDownloaded = 1")
     fun getDownloadedCountFlow(novelId: String): Flow<Int>

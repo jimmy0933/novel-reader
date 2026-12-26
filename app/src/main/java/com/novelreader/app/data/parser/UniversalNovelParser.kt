@@ -10,7 +10,9 @@ data class ParsedNovelDetail(
     val intro: String,
     val chapters: List<ParsedChapterInfo>,
     /** 連載狀態：true=已完結、false=連載中、null=網站未提供 */
-    val isFinished: Boolean? = null
+    val isFinished: Boolean? = null,
+    /** true=完整目錄抓取失敗，chapters 只有書頁上列出的部分章節，不可用來更新既有的書 */
+    val isPartial: Boolean = false
 )
 
 data class ParsedChapterInfo(
@@ -113,53 +115,9 @@ class UniversalNovelParser {
             filtered
         }
 
-        val collectedChapters = mutableListOf<ParsedChapterInfo>()
-        val seenUrls = mutableSetOf<String>()
-
-        for (link in chapterLinks) {
-            val href = link.attr("abs:href")
-            val linkTitle = link.text().trim()
-            if (href.isNotBlank() && linkTitle.isNotBlank() && !seenUrls.contains(href)) {
-                seenUrls.add(href)
-                collectedChapters.add(
-                    ParsedChapterInfo(
-                        title = linkTitle,
-                        url = href,
-                        index = 0
-                    )
-                )
-            }
-        }
-
-        // 依章節目錄原網頁順序或章節數字排序
-        // 檢查原網頁抓取的章節是否已大致依章節號排序（例如第1章比第89章更早出現）
-        val hasNumbers = collectedChapters.count { extractChapterNumber(it.title) != null }
-        val sortedChapters = if (hasNumbers > collectedChapters.size / 2) {
-            // 如果大部分章節都有數字，但可能有些雜項
-            val firstNum = collectedChapters.firstNotNullOfOrNull { extractChapterNumber(it.title) } ?: 0L
-            val lastNum = collectedChapters.reversed().firstNotNullOfOrNull { extractChapterNumber(it.title) } ?: 0L
-
-            if (firstNum > lastNum) {
-                // 原網頁是倒序（最新章節在最上），將其翻轉為正序
-                collectedChapters.reversed()
-            } else {
-                // 原網頁本身就是正序，依照網頁結構保留正確章節次序；有數字的排前，無數字的沉底
-                collectedChapters.sortedWith(Comparator { a, b ->
-                    val numA = extractChapterNumber(a.title)
-                    val numB = extractChapterNumber(b.title)
-                    when {
-                        numA != null && numB != null -> numA.compareTo(numB)
-                        numA != null && numB == null -> -1
-                        numA == null && numB != null -> 1
-                        else -> 0
-                    }
-                })
-            }
-        } else {
-            collectedChapters
-        }.mapIndexed { idx, chapter ->
-            chapter.copy(index = idx)
-        }
+        val links = chapterLinks.map { ParsedChapterInfo(it.text().trim(), it.attr("abs:href"), 0) }
+            .filter { it.url.isNotBlank() && it.title.isNotBlank() }
+        val sortedChapters = orderChapters(links).mapIndexed { idx, chapter -> chapter.copy(index = idx) }
 
         return ParsedNovelDetail(
             title = cleanTitle(title),
@@ -169,6 +127,26 @@ class UniversalNovelParser {
             chapters = sortedChapters,
             isFinished = parseFinishedStatus(doc)
         )
+    }
+
+    /**
+     * 去除重複連結並排成正序。以網頁原本的順序為準，不依章節號重排
+     * （序章沒有章節號、分卷的書每卷重新編號），只有整體是倒序時才翻轉。
+     */
+    private fun orderChapters(links: List<ParsedChapterInfo>): List<ParsedChapterInfo> {
+        // 目錄前後可能另有「最新章節」區塊造成重複：保留第一次或最後一次出現，取順序較連貫的
+        val keepFirst = links.distinctBy { it.url }
+        val candidates = if (keepFirst.size == links.size) listOf(keepFirst)
+            else listOf(keepFirst, links.asReversed().distinctBy { it.url }.asReversed())
+
+        return candidates.map { chapters ->
+            val numbers = chapters.mapNotNull { extractChapterNumber(it.title) }
+            val pairs = numbers.zipWithNext()
+            val ascending = pairs.count { (a, b) -> b > a }
+            val descending = pairs.count { (a, b) -> b < a }
+            if (numbers.size > chapters.size / 2 && descending > ascending) chapters.reversed() to ascending
+            else chapters to descending
+        }.minByOrNull { (_, breaks) -> breaks }?.first.orEmpty()
     }
 
     // ---------- 小說之家 (xszj.org) ----------

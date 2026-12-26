@@ -106,6 +106,11 @@ class MainActivity : ComponentActivity() {
                 var showBatteryDialog by remember { mutableStateOf(false) }
                 val appPrefs = remember { getSharedPreferences("app_prefs", MODE_PRIVATE) }
 
+                // 只有該頁仍在最上層才返回：避免連按返回、或匯入完成時使用者早已離開，多退一頁變成空白畫面
+                fun goBack(from: androidx.navigation.NavBackStackEntry) {
+                    if (navController.currentBackStackEntry?.id == from.id) navController.popBackStack()
+                }
+
                 fun startDownload(novelId: String) {
                     repository.startDownloadAllChapters(novelId)
                     Toast.makeText(this@MainActivity, "已在背景開始整部下載，可鎖屏或離開 App", Toast.LENGTH_SHORT).show()
@@ -173,7 +178,7 @@ class MainActivity : ComponentActivity() {
                         NovelDetailScreen(
                             novel = novel,
                             chapters = chapters,
-                            onBack = { navController.popBackStack() },
+                            onBack = { goBack(backStackEntry) },
                             onChapterClick = { index ->
                                 navController.navigate("reader/$novelId/$index")
                             },
@@ -255,27 +260,27 @@ class MainActivity : ComponentActivity() {
                                 initialChapterIndex = resolvedChapterIndex!!,
                                 repository = repository,
                                 autoReadAloud = backStackEntry.arguments?.getBoolean("autoRead") ?: false,
-                                onBack = { navController.popBackStack() }
+                                onBack = { goBack(backStackEntry) }
                             )
                         }
                     }
 
                     // 設定與診斷記錄
-                    composable("settings") {
-                        SettingsScreen(onBack = { navController.popBackStack() })
+                    composable("settings") { backStackEntry ->
+                        SettingsScreen(onBack = { goBack(backStackEntry) })
                     }
 
                     // 4. 內建瀏覽器
-                    composable("web_browser") {
+                    composable("web_browser") { backStackEntry ->
                         WebBrowserScreen(
-                            onBack = { navController.popBackStack() },
+                            onBack = { goBack(backStackEntry) },
                             onImportHtml = { url, html ->
                                 lifecycleScope.launch {
                                     Toast.makeText(this@MainActivity, "正在解析並加入書架...", Toast.LENGTH_SHORT).show()
                                     val result = repository.importNovelFromUrl(url, html)
                                     if (result.isSuccess) {
                                         Toast.makeText(this@MainActivity, "成功加入書架！", Toast.LENGTH_SHORT).show()
-                                        navController.popBackStack()
+                                        goBack(backStackEntry)
                                     } else {
                                         Toast.makeText(this@MainActivity, "匯入失敗：${result.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
                                     }
