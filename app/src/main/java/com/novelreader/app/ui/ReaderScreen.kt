@@ -380,8 +380,10 @@ fun ReaderScreen(
 
     // 朗讀時螢幕保持開啟；暫停、停止或離開閱讀頁後恢復系統的自動熄滅
     val readerView = androidx.compose.ui.platform.LocalView.current
-    DisposableEffect(readerView, readAloudActive) {
-        readerView.keepScreenOn = readAloudActive
+    var keepScreenOnSetting by remember { mutableStateOf(prefs.getBoolean("tts_keep_screen_on", true)) }
+    val keepScreenOn = readAloudActive && keepScreenOnSetting
+    DisposableEffect(readerView, keepScreenOn) {
+        readerView.keepScreenOn = keepScreenOn
         onDispose { readerView.keepScreenOn = false }
     }
 
@@ -840,6 +842,22 @@ fun ReaderScreen(
                         ) {
                             Text("語速: ${speechRate}x")
                         }
+                    }
+
+                    // 朗讀時螢幕常亮
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("朗讀時螢幕常亮", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = keepScreenOnSetting,
+                            onCheckedChange = {
+                                keepScreenOnSetting = it
+                                prefs.edit().putBoolean("tts_keep_screen_on", it).apply()
+                            }
+                        )
                     }
                 }
             }
