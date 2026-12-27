@@ -128,7 +128,10 @@ fun ReaderScreen(
             )
         }
     }
+    // 朗讀進行中（含換章下載的空檔，避免空檔時螢幕立刻熄滅）
+    var readAloudActive by remember { mutableStateOf(false) }
     fun notifyReadAloud(playing: Boolean, chapterTitle: String? = null) {
+        readAloudActive = playing
         if (chapterTitle != null) readAloudChapterTitleRef[0] = chapterTitle
         com.novelreader.app.tts.ReadAloudService.update(
             context, novelTitleRef[0].ifBlank { "小說閱讀器" }, readAloudChapterTitleRef[0], playing
@@ -358,6 +361,7 @@ fun ReaderScreen(
                 if (chapterIndex > 0) goToChapter(chapterIndex - 1)
             }
             override fun onClose() {
+                readAloudActive = false
                 ttsJobRef[0]?.cancel()
                 ttsManager.stop()
             }
@@ -372,6 +376,13 @@ fun ReaderScreen(
             autoReadPending = false
             readChapterAloud(chapterIndex, prefs.getInt("pos_${novelId}_${chapterIndex}", 0))
         }
+    }
+
+    // 朗讀時螢幕保持開啟；暫停、停止或離開閱讀頁後恢復系統的自動熄滅
+    val readerView = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(readerView, readAloudActive) {
+        readerView.keepScreenOn = readAloudActive
+        onDispose { readerView.keepScreenOn = false }
     }
 
     // 當 TTS 唸到某一行時，自動滾動到該行
