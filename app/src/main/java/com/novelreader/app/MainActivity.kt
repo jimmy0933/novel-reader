@@ -111,6 +111,18 @@ class MainActivity : ComponentActivity() {
                     if (navController.currentBackStackEntry?.id == from.id) navController.popBackStack()
                 }
 
+                fun showImported(imported: com.novelreader.app.data.repository.ImportedNovel) {
+                    if (imported.isPartial) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已加入書架，但目錄沒抓完整，只有 ${imported.chapterCount} 章。請稍後到作品頁按同步補齊",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "成功加入書架！", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
                 fun startDownload(novelId: String) {
                     repository.startDownloadAllChapters(novelId)
                     Toast.makeText(this@MainActivity, "已在背景開始整部下載，可鎖屏或離開 App", Toast.LENGTH_SHORT).show()
@@ -279,7 +291,7 @@ class MainActivity : ComponentActivity() {
                                     Toast.makeText(this@MainActivity, "正在解析並加入書架...", Toast.LENGTH_SHORT).show()
                                     val result = repository.importNovelFromUrl(url, html)
                                     if (result.isSuccess) {
-                                        Toast.makeText(this@MainActivity, "成功加入書架！", Toast.LENGTH_SHORT).show()
+                                        showImported(result.getOrThrow())
                                         goBack(backStackEntry)
                                     } else {
                                         Toast.makeText(this@MainActivity, "匯入失敗：${result.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
@@ -345,7 +357,7 @@ class MainActivity : ComponentActivity() {
                                         val result = repository.importNovelFromUrl(inputUrl.trim())
                                         isImporting = false
                                         if (result.isSuccess) {
-                                            Toast.makeText(this@MainActivity, "成功加入書架！", Toast.LENGTH_SHORT).show()
+                                            showImported(result.getOrThrow())
                                             showAddDialog = false
                                             inputUrl = ""
                                         } else {

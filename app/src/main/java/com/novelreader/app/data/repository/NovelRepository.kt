@@ -17,6 +17,9 @@ import okhttp3.Request
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+/** 加入書架的結果；[isPartial] 表示完整目錄抓取失敗，只加入了書頁上列出的部分章節 */
+class ImportedNovel(val novel: NovelEntity, val chapterCount: Int, val isPartial: Boolean)
+
 class NovelRepository(private val context: Context) {
     private val db = AppDatabase.getDatabase(context)
     private val novelDao = db.novelDao()
@@ -501,7 +504,7 @@ class NovelRepository(private val context: Context) {
     /**
      * 從網址直接抓取或從 WebView 傳入 HTML 解析並加入書架
      */
-    suspend fun importNovelFromUrl(rawUrl: String, htmlContent: String? = null): Result<NovelEntity> = withContext(Dispatchers.IO) {
+    suspend fun importNovelFromUrl(rawUrl: String, htmlContent: String? = null): Result<ImportedNovel> = withContext(Dispatchers.IO) {
         try {
             val url = parser.xszjBookUrl(rawUrl) ?: parser.ixdzsBookUrl(rawUrl) ?: parser.novel543BookUrl(rawUrl) ?: rawUrl
 
@@ -580,8 +583,8 @@ class NovelRepository(private val context: Context) {
                 chapterDao.insertChapters(chapterEntities)
             }
 
-            AppLog.log(context, "匯入成功", "${finalNovel.title}, 章節=${detail.chapters.size}, url=$url")
-            Result.success(finalNovel)
+            AppLog.log(context, "匯入成功", "${finalNovel.title}, 章節=${detail.chapters.size}${if (detail.isPartial) "（目錄不完整）" else ""}, url=$url")
+            Result.success(ImportedNovel(finalNovel, detail.chapters.size, detail.isPartial))
         } catch (e: Exception) {
             AppLog.log(context, "匯入例外", "url=$rawUrl, ${e::class.java.simpleName}: ${e.message}")
             Result.failure(e)

@@ -120,7 +120,7 @@ class UniversalNovelParser {
         val sortedChapters = orderChapters(links).mapIndexed { idx, chapter -> chapter.copy(index = idx) }
 
         return ParsedNovelDetail(
-            title = cleanTitle(title),
+            title = cleanTitle(title, author),
             author = cleanAuthor(author),
             coverUrl = coverUrl,
             intro = intro.trim(),
@@ -293,7 +293,7 @@ class UniversalNovelParser {
         val chapters = parseNovel543Toc(doc.outerHtml(), doc.location())
             .filter { !it.title.contains("目錄") && !it.title.contains("目录") }
             .mapIndexed { i, c -> c.copy(index = i) }
-        return ParsedNovelDetail(cleanTitle(title), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
+        return ParsedNovelDetail(cleanTitle(title, author), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
     }
 
     // ---------- 愛下電子書 (ixdzs.tw / ixdzs8.com …) ----------
@@ -368,7 +368,7 @@ class UniversalNovelParser {
             else ParsedChapterInfo(text, href, 0)
         }.sortedBy { Regex("/p(\\d+)\\.html").find(it.url)?.groupValues?.get(1)?.toLongOrNull() ?: Long.MAX_VALUE }
             .mapIndexed { i, c -> c.copy(index = i) }
-        return ParsedNovelDetail(cleanTitle(title), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
+        return ParsedNovelDetail(cleanTitle(title, author), cleanAuthor(author), cover, intro, chapters, parseFinishedStatus(doc))
     }
 
     /** ixdzs 章節正文在 article.page-content 的 section 內，每段一個 <p> */
@@ -389,12 +389,25 @@ class UniversalNovelParser {
         return status.contains("完") || status.contains("已結束") || status.contains("已结束")
     }
 
-    private fun cleanTitle(raw: String): String {
-        return raw.replace(Regex("【.*?】"), "")
+    /** 去掉標題後面附的作者與網站名稱；書名本身的「-」（如 Re-Zero）要保留 */
+    private fun cleanTitle(raw: String, author: String): String {
+        val name = raw.replace(Regex("【.*?】"), "")
             .replace(Regex("《(.*?)》"), "$1")
-            .split("|", "_", "-").firstOrNull()?.trim()
-            ?.ifBlank { raw.trim() } ?: raw.trim()
+            .trim()
+            .split(Regex("[|_]|\\s[-–—]\\s")).first().trim()
+
+        val parts = name.split("-").toMutableList()
+        val writer = cleanAuthor(author)
+        val hasSiteName = parts.size > 1 && siteNameRegex.containsMatchIn(parts.last().trim())
+        if (hasSiteName) parts.removeAt(parts.lastIndex)
+        // 「書名-作者」或「書名-作者-網站」
+        if (parts.size > 1 && (parts.last().trim() == writer || (hasSiteName && writer == "未知作者"))) {
+            parts.removeAt(parts.lastIndex)
+        }
+        return parts.joinToString("-").trim().ifBlank { raw.trim() }
     }
+
+    private val siteNameRegex = Regex("[網网]$|最新章[節节]|(全文|免[費费]|在[線线]|[線线]上)([閱阅][讀读]|看)|[無无][彈弹]窗|[筆笔]趣[閣阁]|TXT", RegexOption.IGNORE_CASE)
 
     private fun cleanAuthor(raw: String): String {
         return raw.replace(Regex("^作者\\s*[:：]\\s*"), "").trim()
@@ -420,10 +433,14 @@ class UniversalNovelParser {
 
         // 將 <p> 或 <br> 替換保留換行，其餘轉成純文字
         val paragraphs = contentElement.select("p").map { it.text().trim() }.filter { it.isNotBlank() }
-        return if (paragraphs.isNotEmpty()) {
+        // 有些網頁只有提示或廣告用 <p>，正文直接以 <br> 換行：<p> 佔不到一半文字時改取全部
+        // （連結多半是上下章導覽，不列入計算；找不到正文區塊時整頁雜訊太多，不做此判斷）
+        val mostlyOutsideP = contentElement !== doc.body() && paragraphs.isNotEmpty() &&
+            contentElement.clone().apply { select("a").remove() }.text().length > paragraphs.sumOf { it.length } * 2
+        return if (paragraphs.isNotEmpty() && !mostlyOutsideP) {
             paragraphs.joinToString("\n\n")
         } else {
-            // 沒有 <p> 標籤時直接取 text
+            contentElement.select("p, div").forEach { it.prependText("\n").appendText("\n") }
             contentElement.wholeText()
                 .lines()
                 .map { it.trim() }

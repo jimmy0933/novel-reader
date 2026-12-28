@@ -115,4 +115,32 @@ class WorkerIntegrationTest {
         assertEquals(2, data.getInt("SUCCESS_COUNT", 0))
         assertEquals(0, data.getInt("FAILED_COUNT", -1))
     }
+
+    @Test
+    fun missingChapterIsNotRetriedForever() = runBlocking {
+        val missingRequests = java.util.concurrent.atomic.AtomicInteger()
+        mockWebServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                if (request.path == "/gone") {
+                    missingRequests.incrementAndGet()
+                    MockResponse().setResponseCode(404)
+                } else {
+                    MockResponse().setBody("<div id='content'><p>Text</p></div>")
+                }
+        }
+        withContext(Dispatchers.IO) {
+            db.novelDao().insertNovel(NovelEntity("gone", "T", "", "", "", "http://localhost/gone", totalChapters = 2))
+            db.chapterDao().insertChapters(listOf("/gone", "/ok").mapIndexed { i, path ->
+                ChapterEntity("gone", i, "c$i", "Chapter $i", mockWebServer.url(path).toString())
+            })
+        }
+
+        val result = TestListenableWorkerBuilder<NovelDownloadWorker>(context)
+            .setInputData(workDataOf("NOVEL_ID" to "gone")).build().doWork()
+
+        assertTrue(result is Result.Failure)
+        assertEquals(1, (result as Result.Failure).outputData.getInt("FAILED_COUNT", -1))
+        assertEquals(1, result.outputData.getInt("SUCCESS_COUNT", -1))
+        assertEquals(2, missingRequests.get())
+    }
 }

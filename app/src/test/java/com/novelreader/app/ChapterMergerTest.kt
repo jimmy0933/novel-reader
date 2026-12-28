@@ -3,7 +3,6 @@ package com.novelreader.app
 import com.novelreader.app.data.local.ChapterEntity
 import com.novelreader.app.data.parser.ParsedChapterInfo
 import com.novelreader.app.data.repository.ChapterMerger
-import com.novelreader.app.ui.isTemporaryDownloadError
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -50,13 +49,5 @@ class ChapterMergerTest {
         assertEquals(3, plan.chapters.size)
         assertTrue(plan.chapters[0].isDownloaded)
         assertTrue(plan.toUpdate.isEmpty() && plan.toDelete.isEmpty())
-    }
-
-    @Test
-    fun onlyTemporaryErrorsAreRetried() {
-        assertTrue(isTemporaryDownloadError(java.net.SocketTimeoutException()))
-        assertTrue(isTemporaryDownloadError(IllegalStateException("HTTP 503: x")))
-        assertFalse(isTemporaryDownloadError(IllegalStateException("HTTP 404: x")))
-        assertFalse(isTemporaryDownloadError(null))
     }
 }

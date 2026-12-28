@@ -32,6 +32,7 @@ class NovelDownloadWorker(
         .build()
 
     companion object {
+        private val failuresByWork = java.util.concurrent.ConcurrentHashMap<java.util.UUID, DownloadFailures>()
         const val CHANNEL_ID = "download_channel"
         const val CHANNEL_NAME = "小說下載服務"
         const val NOTIFICATION_ID_OFFSET = 1000
@@ -145,12 +146,16 @@ class NovelDownloadWorker(
             val app = context.applicationContext as? com.novelreader.app.NovelApplication
             val repository = app?.repository
 
+            // 同一個下載工作重試時沿用先前的失敗記錄，抓不到的章節才不會每次從頭再試
+            val failures = failuresByWork.getOrPut(id) { DownloadFailures() }
+
             while (hasMorePending) {
                 if (isStopped) {
                     return@withContext Result.retry()
                 }
 
                 val pendingChapters = db.chapterDao().getPendingDownloadChapters(novelId)
+                    .filterNot { failures.isGivenUp(it.chapterId) }
                 val total = db.chapterDao().getChapterCount(novelId)
                 val pendingCount = pendingChapters.size
 
@@ -200,6 +205,7 @@ class NovelDownloadWorker(
                     if (downloadResult.isSuccess) {
                         overallSuccess++
                         passSuccess++
+                        failures.onSuccess(chapter.chapterId)
                     } else {
                         val ex = downloadResult.exceptionOrNull()
                         if (ex is kotlinx.coroutines.CancellationException) {
@@ -210,6 +216,8 @@ class NovelDownloadWorker(
                         }
                         overallFailed++
                         failedChaptersIndices.add(chapter.chapterIndex)
+                        failures.onFailure(chapter.chapterId, ex)
+                        if (failures.isBlocked) break
                         // 失敗多半是網站限流，放慢節奏避免越抓越被擋
                         delay(4_000L)
                     }
@@ -223,9 +231,11 @@ class NovelDownloadWorker(
                 if (isStopped) {
                     return@withContext Result.retry()
                 }
+                if (failures.isBlocked) break
+                if (db.chapterDao().getPendingDownloadChapters(novelId).all { failures.isGivenUp(it.chapterId) }) break
                 if (passSuccess > 0) {
                     noProgressPasses = 0
-                    if (db.chapterDao().getPendingDownloadChapters(novelId).isNotEmpty()) delay(2_000L)
+                    delay(2_000L)
                 } else {
                     noProgressPasses++
                     if (noProgressPasses >= 5) break
@@ -241,7 +251,10 @@ class NovelDownloadWorker(
 
             db.novelDao().refreshDownloadedCount(novelId)
 
-            val willRetry = overallFailed > 0 && !isStopped && runAttemptCount < 20
+            // 只有還可能抓得到的章節才值得自動重試；被網站封鎖時交給使用者決定何時再試
+            val canRecover = !failures.isBlocked && stillPending.any { !failures.isGivenUp(it.chapterId) }
+            val willRetry = canRecover && !isStopped && runAttemptCount < 20
+            if (!willRetry && !isStopped) failuresByWork.remove(id)
             val willStopRetry = isStopped
             val status = if (isStopped) "STOPPED" else if (willRetry) "WAITING_RETRY" else if (overallFailed == 0) "SUCCESS" else "PARTIAL_SUCCESS"
             val msg = if (isStopped) "Worker was stopped by OS/User" else if (willRetry) "Waiting for retry..." else "Completed pass"
@@ -260,6 +273,10 @@ class NovelDownloadWorker(
                 if (!willRetry && !isStopped) {
                     val completionText = if (overallFailed == 0) {
                         "《$novelTitle》離線下載完成"
+                    } else if (failures.isBlocked) {
+                        "《$novelTitle》網站拒絕存取，已停止下載，還有 $overallFailed 章未下載。請過一陣子再試，或先用內建瀏覽器打開該網站"
+                    } else if (!canRecover) {
+                        "《$novelTitle》下載結束，有 $overallFailed 章在網站上抓不到 (可再次點擊下載重試)"
                     } else {
                         "《$novelTitle》最終下載結果：成功 $overallSuccess 章，失敗 $overallFailed 章 (可再次點擊下載重試)"
                     }
